@@ -1,0 +1,468 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::Router;
+use axum::extract::multipart::Field;
+use axum::extract::{DefaultBodyLimit, Multipart, Path as AxumPath, State};
+use axum::http::StatusCode;
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::routing::{get, post};
+use maud::{DOCTYPE, Html as MaudHtml, html};
+use rallylog_core::{Game, GameId, Job, JobKind, StoreError};
+use tokio::io::AsyncWriteExt;
+use tracing::error;
+
+use crate::AppState;
+
+static UPLOAD_SEQ: AtomicU64 = AtomicU64::new(0);
+
+pub fn build_router(state: AppState) -> Router {
+    Router::new()
+        .route("/", get(index))
+        .route(
+            "/games",
+            post(upload_game).layer(DefaultBodyLimit::disable()),
+        )
+        .route("/games/{id}", get(show_game))
+        .route("/healthz", get(healthz))
+        .with_state(state)
+}
+
+enum AppError {
+    BadRequest(String),
+    NotFound(String),
+    Internal(String),
+}
+
+impl From<StoreError> for AppError {
+    fn from(err: StoreError) -> Self {
+        Self::Internal(err.to_string())
+    }
+}
+
+impl From<tokio::task::JoinError> for AppError {
+    fn from(err: tokio::task::JoinError) -> Self {
+        Self::Internal(err.to_string())
+    }
+}
+
+impl IntoResponse for AppError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::BadRequest(msg) => (
+                StatusCode::BAD_REQUEST,
+                Html(render_error("Bad Request", &msg).into_string()),
+            )
+                .into_response(),
+            Self::NotFound(msg) => (
+                StatusCode::NOT_FOUND,
+                Html(render_error("Not Found", &msg).into_string()),
+            )
+                .into_response(),
+            Self::Internal(msg) => {
+                error!(error = %msg, "internal server error");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Html(
+                        render_error("Internal Server Error", "An unexpected error occurred.")
+                            .into_string(),
+                    ),
+                )
+                    .into_response()
+            }
+        }
+    }
+}
+
+async fn healthz() -> impl IntoResponse {
+    (StatusCode::OK, "ok")
+}
+
+struct GameSummary {
+    game: Game,
+    status: String,
+}
+
+async fn index(State(state): State<AppState>) -> Result<Html<String>, AppError> {
+    let store = Arc::clone(&state.store);
+    let summaries = tokio::task::spawn_blocking(move || -> Result<Vec<GameSummary>, StoreError> {
+        let guard = store.lock().expect("store lock poisoned");
+        let games = guard.list_games()?;
+        let mut out = Vec::with_capacity(games.len());
+        for game in games {
+            let jobs = guard.list_jobs(game.id)?;
+            let status = jobs
+                .last()
+                .map_or_else(|| "none".to_owned(), |j| j.status.as_str().to_owned());
+            out.push(GameSummary { game, status });
+        }
+        Ok(out)
+    })
+    .await??;
+
+    Ok(Html(render_index(&summaries).into_string()))
+}
+
+struct UploadedVideo {
+    upload_dir: PathBuf,
+    original_path: PathBuf,
+    file_stem: Option<String>,
+    bytes_written: u64,
+}
+
+async fn upload_game(
+    State(state): State<AppState>,
+    mut multipart: Multipart,
+) -> Result<Redirect, AppError> {
+    let mut title: Option<String> = None;
+    let mut uploaded: Option<UploadedVideo> = None;
+
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| AppError::BadRequest(format!("invalid multipart payload: {e}")))?
+    {
+        match field.name() {
+            Some("title") => {
+                let text = field
+                    .text()
+                    .await
+                    .map_err(|e| AppError::BadRequest(format!("invalid title field: {e}")))?;
+                title = Some(text);
+            }
+            Some("video") => {
+                if let Some(prev) = uploaded.take() {
+                    let _ = tokio::fs::remove_dir_all(&prev.upload_dir).await;
+                }
+                uploaded = Some(stream_video_field(&state.data_dir, field).await?);
+            }
+            _ => {}
+        }
+    }
+
+    let Some(uploaded) = uploaded else {
+        return Err(AppError::BadRequest("missing video field".to_owned()));
+    };
+
+    if uploaded.bytes_written == 0 {
+        let _ = tokio::fs::remove_dir_all(&uploaded.upload_dir).await;
+        return Err(AppError::BadRequest("uploaded video is empty".to_owned()));
+    }
+
+    let final_title = title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or(uploaded.file_stem)
+        .unwrap_or_else(|| "Untitled game".to_owned());
+
+    let original_path_str = uploaded.original_path.to_string_lossy().into_owned();
+    let store = Arc::clone(&state.store);
+    let db_result = tokio::task::spawn_blocking(move || -> Result<Game, StoreError> {
+        let guard = store.lock().expect("store lock poisoned");
+        let game = guard.create_game(&final_title, &original_path_str)?;
+        guard.enqueue_job(game.id, JobKind::Ingest)?;
+        Ok(game)
+    })
+    .await;
+
+    let game = match db_result {
+        Ok(Ok(game)) => game,
+        Ok(Err(err)) => {
+            let _ = tokio::fs::remove_dir_all(&uploaded.upload_dir).await;
+            return Err(AppError::from(err));
+        }
+        Err(err) => {
+            let _ = tokio::fs::remove_dir_all(&uploaded.upload_dir).await;
+            return Err(AppError::from(err));
+        }
+    };
+
+    Ok(Redirect::to(&format!("/games/{}", game.id.0)))
+}
+
+async fn stream_video_field(
+    data_dir: &Path,
+    mut field: Field<'_>,
+) -> Result<UploadedVideo, AppError> {
+    let file_name = field.file_name().map(str::to_owned);
+    let ext = file_name
+        .as_deref()
+        .map_or_else(|| "bin".to_owned(), sanitize_extension);
+    let file_stem = file_name.as_deref().and_then(|name| {
+        Path::new(name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    });
+
+    let upload_dir = data_dir.join("games").join(next_upload_id());
+    tokio::fs::create_dir_all(&upload_dir)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to create upload dir: {e}")))?;
+
+    let original_path = upload_dir.join(format!("original.{ext}"));
+    let write_result: Result<u64, AppError> = async {
+        let mut file = tokio::fs::File::create(&original_path)
+            .await
+            .map_err(|e| AppError::Internal(format!("failed to create upload file: {e}")))?;
+        let mut total: u64 = 0;
+        while let Some(chunk) = field
+            .chunk()
+            .await
+            .map_err(|e| AppError::BadRequest(format!("failed to read video upload: {e}")))?
+        {
+            total = total.saturating_add(chunk.len() as u64);
+            file.write_all(&chunk)
+                .await
+                .map_err(|e| AppError::Internal(format!("failed to write video upload: {e}")))?;
+        }
+        file.flush()
+            .await
+            .map_err(|e| AppError::Internal(format!("failed to flush video upload: {e}")))?;
+        Ok(total)
+    }
+    .await;
+
+    match write_result {
+        Ok(bytes_written) => Ok(UploadedVideo {
+            upload_dir,
+            original_path,
+            file_stem,
+            bytes_written,
+        }),
+        Err(err) => {
+            let _ = tokio::fs::remove_dir_all(&upload_dir).await;
+            Err(err)
+        }
+    }
+}
+
+async fn show_game(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<i64>,
+) -> Result<Html<String>, AppError> {
+    let store = Arc::clone(&state.store);
+    let found =
+        tokio::task::spawn_blocking(move || -> Result<Option<(Game, Vec<Job>)>, StoreError> {
+            let guard = store.lock().expect("store lock poisoned");
+            let Some(game) = guard.get_game(GameId(id))? else {
+                return Ok(None);
+            };
+            let jobs = guard.list_jobs(game.id)?;
+            Ok(Some((game, jobs)))
+        })
+        .await??;
+
+    let Some((game, jobs)) = found else {
+        return Err(AppError::NotFound(format!("Game {id} not found.")));
+    };
+
+    Ok(Html(render_game(&game, &jobs).into_string()))
+}
+
+fn next_upload_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let seq = UPLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{nanos}-{seq}")
+}
+
+fn sanitize_extension(file_name: &str) -> String {
+    let ext = Path::new(file_name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| {
+            s.chars()
+                .filter(char::is_ascii_alphanumeric)
+                .take(10)
+                .collect::<String>()
+                .to_ascii_lowercase()
+        })
+        .filter(|s| !s.is_empty());
+    ext.unwrap_or_else(|| "bin".to_owned())
+}
+
+fn layout(title: &str, body: &MaudHtml) -> MaudHtml {
+    html! {
+        (DOCTYPE)
+        html lang="en" {
+            head {
+                meta charset="utf-8";
+                meta name="viewport" content="width=device-width, initial-scale=1";
+                title { (title) " - rallylog" }
+                style {
+                    "body { font-family: system-ui, sans-serif; max-width: 900px; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; }"
+                    "table { border-collapse: collapse; width: 100%; margin-top: 1rem; }"
+                    "th, td { border: 1px solid #ddd; padding: 0.5rem; text-align: left; }"
+                    "th { background: #f5f5f5; }"
+                    "form { display: grid; gap: 0.75rem; max-width: 480px; margin-bottom: 2rem; }"
+                    ".error { color: #b00020; font-family: monospace; white-space: pre-wrap; }"
+                }
+            }
+            body {
+                header {
+                    h1 { a href="/" { "rallylog" } }
+                }
+                main { (body) }
+            }
+        }
+    }
+}
+
+fn render_index(games: &[GameSummary]) -> MaudHtml {
+    layout(
+        "Games",
+        &html! {
+            section {
+                h2 { "Upload game video" }
+                form method="post" action="/games" enctype="multipart/form-data" {
+                    label {
+                        "Title"
+                        br;
+                        input type="text" name="title" placeholder="e.g. Tuesday singles vs Alex" required;
+                    }
+                    label {
+                        "Video file"
+                        br;
+                        input type="file" name="video" accept="video/*" required;
+                    }
+                    div {
+                        button type="submit" { "Upload" }
+                    }
+                }
+            }
+            section {
+                h2 { "Games" }
+                @if games.is_empty() {
+                    p { "No games uploaded yet." }
+                } @else {
+                    table {
+                        thead {
+                            tr {
+                                th { "Title" }
+                                th { "Status" }
+                                th { "Duration" }
+                                th { "Created" }
+                            }
+                        }
+                        tbody {
+                            @for entry in games {
+                                tr {
+                                    td {
+                                        a href=(format!("/games/{}", entry.game.id.0)) {
+                                            (entry.game.title)
+                                        }
+                                    }
+                                    td { (entry.status) }
+                                    td {
+                                        @if let Some(dur) = entry.game.duration_s {
+                                            (format!("{dur:.1}s"))
+                                        } @else {
+                                            "-"
+                                        }
+                                    }
+                                    td { (entry.game.created_at) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+    )
+}
+
+fn render_game(game: &Game, jobs: &[Job]) -> MaudHtml {
+    layout(
+        &game.title,
+        &html! {
+            p { a href="/" { "Back to games" } }
+            h2 { (game.title) }
+            dl {
+                dt { "ID" }
+                dd { (game.id.0) }
+                dt { "Created" }
+                dd { (game.created_at) }
+                dt { "Duration" }
+                dd {
+                    @if let Some(dur) = game.duration_s {
+                        (format!("{dur:.1}s"))
+                    } @else {
+                        "Pending"
+                    }
+                }
+                dt { "Original" }
+                dd { code { (game.original_path) } }
+                dt { "Proxy" }
+                dd {
+                    @if let Some(proxy) = &game.proxy_path {
+                        code { (proxy) }
+                    } @else {
+                        "-"
+                    }
+                }
+                dt { "Audio" }
+                dd {
+                    @if let Some(audio) = &game.audio_path {
+                        code { (audio) }
+                    } @else {
+                        "-"
+                    }
+                }
+            }
+            section {
+                h3 { "Jobs" }
+                @if jobs.is_empty() {
+                    p { "No jobs." }
+                } @else {
+                    table {
+                        thead {
+                            tr {
+                                th { "ID" }
+                                th { "Kind" }
+                                th { "Status" }
+                                th { "Error" }
+                                th { "Updated" }
+                            }
+                        }
+                        tbody {
+                            @for job in jobs {
+                                tr {
+                                    td { (job.id.0) }
+                                    td { (job.kind.as_str()) }
+                                    td { (job.status.as_str()) }
+                                    td {
+                                        @if let Some(err) = &job.error {
+                                            span class="error" { (err) }
+                                        } @else {
+                                            "-"
+                                        }
+                                    }
+                                    td { (job.updated_at) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+    )
+}
+
+fn render_error(heading: &str, message: &str) -> MaudHtml {
+    layout(
+        heading,
+        &html! {
+            h2 { (heading) }
+            p { (message) }
+            p { a href="/" { "Back to games" } }
+        },
+    )
+}
