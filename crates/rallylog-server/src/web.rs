@@ -14,7 +14,7 @@ use rallylog_core::{Game, GameId, Job, JobKind, StoreError};
 use tokio::io::AsyncWriteExt;
 use tracing::error;
 
-use crate::AppState;
+use crate::{AppState, review};
 
 static UPLOAD_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -26,11 +26,17 @@ pub fn build_router(state: AppState) -> Router {
             post(upload_game).layer(DefaultBodyLimit::disable()),
         )
         .route("/games/{id}", get(show_game))
+        .route("/games/{id}/review", get(review::page))
+        .route("/games/{id}/video", get(review::video))
+        .route(
+            "/games/{id}/rallies",
+            get(review::list_rallies).put(review::save_rallies),
+        )
         .route("/healthz", get(healthz))
         .with_state(state)
 }
 
-enum AppError {
+pub(crate) enum AppError {
     BadRequest(String),
     NotFound(String),
     Internal(String),
@@ -358,7 +364,7 @@ fn sanitize_extension(file_name: &str) -> String {
     ext.unwrap_or_else(|| "bin".to_owned())
 }
 
-fn layout(title: &str, body: &MaudHtml) -> MaudHtml {
+pub(crate) fn layout(title: &str, body: &MaudHtml) -> MaudHtml {
     html! {
         (DOCTYPE)
         html lang="en" {
@@ -454,6 +460,9 @@ fn render_game(game: &Game, jobs: &[Job]) -> MaudHtml {
         &html! {
             p { a href="/" { "Back to games" } }
             h2 { (game.title) }
+            @if game.proxy_path.is_some() {
+                p { a href=(format!("/games/{}/review", game.id.0)) { "Mark rallies" } }
+            }
             dl {
                 dt { "ID" }
                 dd { (game.id.0) }

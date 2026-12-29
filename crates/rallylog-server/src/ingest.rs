@@ -27,6 +27,12 @@ impl MediaIngest {
 impl Ingest for MediaIngest {
     fn ingest(&self, original: &Path, dir: &Path) -> Result<IngestOutput, String> {
         let info = rallylog_media::probe(original).map_err(|e| format!("probe failed: {e}"))?;
+        if info.is_proxy {
+            return Ok(IngestOutput {
+                proxy_path: original.to_path_buf(),
+                duration_s: info.duration_s,
+            });
+        }
 
         let proxy_path = dir.join("proxy.mp4");
         let opts = ProxyOptions {

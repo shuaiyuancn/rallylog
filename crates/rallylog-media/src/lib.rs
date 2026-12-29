@@ -35,6 +35,9 @@ pub struct MediaInfo {
     pub width: u32,
     pub height: u32,
     pub fps: f64,
+    /// The file already is what `make_proxy` would write, so it can be analysed
+    /// and played in a browser without re-encoding.
+    pub is_proxy: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -52,11 +55,15 @@ pub struct ProxyOptions {
     pub hwaccel: Hwaccel,
 }
 
+/// The largest proxy: 720p at 30 fps.
+const PROXY_HEIGHT: u32 = 720;
+const PROXY_FPS: u32 = 30;
+
 impl Default for ProxyOptions {
     fn default() -> Self {
         Self {
-            height: 720,
-            fps: 30,
+            height: PROXY_HEIGHT,
+            fps: PROXY_FPS,
             hwaccel: Hwaccel::Auto,
         }
     }
@@ -77,6 +84,8 @@ pub fn probe_args(input: &Path) -> Vec<OsString> {
 }
 
 /// Build the `ffmpeg` argument list for writing a video-only analysis proxy.
+///
+/// It has a keyframe every second, so the review page can seek quickly.
 ///
 /// When `use_vaapi` is `true`, hardware decode, scaling, and H.264 encode go
 /// through VAAPI on `/dev/dri/renderD128`. Otherwise software `libx264` is used.
@@ -115,6 +124,8 @@ pub fn proxy_args(
             OsString::from("h264_vaapi"),
             OsString::from("-qp"),
             OsString::from("24"),
+            OsString::from("-g"),
+            OsString::from(opts.fps.to_string()),
             OsString::from("-movflags"),
             OsString::from("+faststart"),
             output.as_os_str().to_os_string(),
@@ -134,6 +145,8 @@ pub fn proxy_args(
             OsString::from("23"),
             OsString::from("-pix_fmt"),
             OsString::from("yuv420p"),
+            OsString::from("-g"),
+            OsString::from(opts.fps.to_string()),
             OsString::from("-movflags"),
             OsString::from("+faststart"),
             output.as_os_str().to_os_string(),
@@ -153,6 +166,8 @@ struct FfprobeOutput {
 #[derive(Deserialize)]
 struct FfprobeStream {
     codec_type: Option<String>,
+    codec_name: Option<String>,
+    pix_fmt: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
     avg_frame_rate: Option<String>,
@@ -162,6 +177,7 @@ struct FfprobeStream {
 
 #[derive(Deserialize)]
 struct FfprobeFormat {
+    format_name: Option<String>,
     duration: Option<String>,
 }
 
@@ -223,11 +239,24 @@ pub fn parse_probe_json(json: &str) -> Result<MediaInfo, MediaError> {
         .or_else(|| video.duration.as_deref().and_then(parse_duration))
         .ok_or_else(|| MediaError::InvalidProbeOutput("missing or invalid duration".to_owned()))?;
 
+    let is_mp4 = parsed
+        .format
+        .as_ref()
+        .and_then(|f| f.format_name.as_deref())
+        .is_some_and(|names| names.split(',').any(|name| name == "mp4"));
+    // Allow for rounding in the reported rate.
+    let is_proxy = is_mp4
+        && video.codec_name.as_deref() == Some("h264")
+        && video.pix_fmt.as_deref() == Some("yuv420p")
+        && height <= PROXY_HEIGHT
+        && fps <= f64::from(PROXY_FPS) + 0.1;
+
     Ok(MediaInfo {
         duration_s,
         width,
         height,
         fps,
+        is_proxy,
     })
 }
 
@@ -343,6 +372,8 @@ mod tests {
                 "23",
                 "-pix_fmt",
                 "yuv420p",
+                "-g",
+                "30",
                 "-movflags",
                 "+faststart",
                 "/out/proxy.mp4",
@@ -386,6 +417,8 @@ mod tests {
                 "h264_vaapi",
                 "-qp",
                 "24",
+                "-g",
+                "30",
                 "-movflags",
                 "+faststart",
                 "/out/proxy.mp4",
