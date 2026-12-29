@@ -1,0 +1,11 @@
+[package]
+name = "rallylog-score"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rallylog-core.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true

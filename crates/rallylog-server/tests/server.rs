@@ -1,0 +1,327 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use http_body_util::BodyExt;
+use rallylog_core::{GameId, JobKind, JobStatus, Store};
+use rallylog_server::{AppState, Ingest, IngestOutput, build_router, run_worker, run_worker_once};
+use tempfile::TempDir;
+use tokio::sync::watch;
+use tower::ServiceExt;
+
+struct FakeIngest {
+    result: Result<f64, String>,
+}
+
+impl FakeIngest {
+    fn succeeding(duration_s: f64) -> Self {
+        Self {
+            result: Ok(duration_s),
+        }
+    }
+
+    fn failing(msg: &str) -> Self {
+        Self {
+            result: Err(msg.to_owned()),
+        }
+    }
+}
+
+impl Ingest for FakeIngest {
+    fn ingest(&self, original: &Path, dir: &Path) -> Result<IngestOutput, String> {
+        assert!(original.exists(), "original video should exist on disk");
+        match &self.result {
+            Ok(duration_s) => {
+                let proxy_path = dir.join("proxy.mp4");
+                let audio_path = dir.join("audio.wav");
+                std::fs::write(&proxy_path, b"fake-proxy").map_err(|e| e.to_string())?;
+                std::fs::write(&audio_path, b"fake-audio").map_err(|e| e.to_string())?;
+                Ok(IngestOutput {
+                    proxy_path,
+                    audio_path: Some(audio_path),
+                    duration_s: *duration_s,
+                })
+            }
+            Err(msg) => Err(msg.clone()),
+        }
+    }
+}
+
+fn test_state(ingest: Arc<dyn Ingest>) -> (TempDir, AppState) {
+    let dir = TempDir::new().expect("create temp dir");
+    let store = Store::open_in_memory().expect("open in-memory store");
+    let state = AppState::new(store, dir.path().to_path_buf(), ingest);
+    (dir, state)
+}
+
+fn multipart_upload_request(title: &str, filename: &str, video_bytes: &[u8]) -> Request<Body> {
+    let boundary = "----rallylog-test-boundary";
+    let mut body = Vec::new();
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\n\
+             Content-Disposition: form-data; name=\"title\"\r\n\r\n\
+             {title}\r\n\
+             --{boundary}\r\n\
+             Content-Disposition: form-data; name=\"video\"; filename=\"{filename}\"\r\n\
+             Content-Type: video/mp4\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(video_bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+    Request::builder()
+        .method("POST")
+        .uri("/games")
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(Body::from(body))
+        .expect("build request")
+}
+
+async fn response_text(resp: axum::response::Response) -> String {
+    let bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect body")
+        .to_bytes();
+    String::from_utf8(bytes.to_vec()).expect("utf8 body")
+}
+
+#[tokio::test]
+async fn healthz_returns_ok() {
+    let (_dir, state) = test_state(Arc::new(FakeIngest::succeeding(10.0)));
+    let app = build_router(state);
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/healthz")
+                .body(Body::empty())
+                .expect("build request"),
+        )
+        .await
+        .expect("request succeeded");
+
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn upload_creates_game_file_and_queued_job() {
+    let (dir, state) = test_state(Arc::new(FakeIngest::succeeding(42.5)));
+    let app = build_router(state.clone());
+
+    let video_bytes = b"fake-mp4-video-payload";
+    let resp = app
+        .clone()
+        .oneshot(multipart_upload_request(
+            "Tuesday singles",
+            "match01.MP4",
+            video_bytes,
+        ))
+        .await
+        .expect("upload request");
+
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    let location = resp
+        .headers()
+        .get(header::LOCATION)
+        .expect("location header")
+        .to_str()
+        .expect("ascii location");
+    assert_eq!(location, "/games/1");
+
+    let (game, jobs) = {
+        let guard = state.store.lock().expect("lock store");
+        let game = guard
+            .get_game(GameId(1))
+            .expect("get game")
+            .expect("game exists");
+        let jobs = guard.list_jobs(game.id).expect("list jobs");
+        (game, jobs)
+    };
+
+    assert_eq!(game.title, "Tuesday singles");
+    let expected_original = dir.path().join("games").join("1").join("original.mp4");
+    let original_path = PathBuf::from(&game.original_path);
+    assert_eq!(original_path, expected_original);
+    assert!(original_path.exists(), "uploaded file should exist on disk");
+    assert_eq!(
+        std::fs::read(&original_path).expect("read uploaded file"),
+        video_bytes
+    );
+
+    let tmp_dir = dir.path().join("tmp");
+    let tmp_entries: Vec<_> = std::fs::read_dir(&tmp_dir)
+        .expect("read tmp dir")
+        .collect::<Result<_, _>>()
+        .expect("list tmp dir entries");
+    assert!(
+        tmp_entries.is_empty(),
+        "tmp dir should be empty after upload"
+    );
+
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].kind, JobKind::Ingest);
+    assert_eq!(jobs[0].status, JobStatus::Queued);
+
+    let index_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/")
+                .body(Body::empty())
+                .expect("build request"),
+        )
+        .await
+        .expect("index request");
+    assert_eq!(index_resp.status(), StatusCode::OK);
+    let body = response_text(index_resp).await;
+    assert!(body.contains("Tuesday singles"));
+    assert!(body.contains("queued"));
+}
+
+#[tokio::test]
+async fn worker_marks_job_done_and_sets_media_paths() {
+    let (_dir, state) = test_state(Arc::new(FakeIngest::succeeding(123.4)));
+    let app = build_router(state.clone());
+
+    assert!(
+        !run_worker_once(&state).await.expect("empty queue"),
+        "empty queue should return false"
+    );
+
+    let resp = app
+        .clone()
+        .oneshot(multipart_upload_request("Club match", "game.mov", b"video"))
+        .await
+        .expect("upload request");
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+
+    let processed = run_worker_once(&state).await.expect("run worker once");
+    assert!(processed, "worker should process queued job");
+
+    let (game, jobs) = {
+        let guard = state.store.lock().expect("lock store");
+        let game = guard
+            .get_game(GameId(1))
+            .expect("get game")
+            .expect("game exists");
+        let jobs = guard.list_jobs(game.id).expect("list jobs");
+        (game, jobs)
+    };
+
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].status, JobStatus::Done);
+    assert_eq!(jobs[0].error, None);
+    assert_eq!(game.duration_s, Some(123.4));
+
+    let original_dir = PathBuf::from(&game.original_path)
+        .parent()
+        .expect("parent dir")
+        .to_path_buf();
+    let expected_proxy = original_dir.join("proxy.mp4");
+    let expected_audio = original_dir.join("audio.wav");
+    assert_eq!(
+        game.proxy_path.as_deref(),
+        Some(expected_proxy.to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        game.audio_path.as_deref(),
+        Some(expected_audio.to_string_lossy().as_ref())
+    );
+    assert!(expected_proxy.exists());
+    assert!(expected_audio.exists());
+
+    let detail_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/games/1")
+                .body(Body::empty())
+                .expect("build request"),
+        )
+        .await
+        .expect("game page request");
+    assert_eq!(detail_resp.status(), StatusCode::OK);
+    let html = response_text(detail_resp).await;
+    assert!(html.contains("Club match"));
+    assert!(html.contains("done"));
+    assert!(html.contains("123.4s"));
+}
+
+#[tokio::test]
+async fn failing_ingest_marks_job_failed_and_shows_error_on_game_page() {
+    let error_text = "ffmpeg exited with status 1: invalid stream";
+    let (_dir, state) = test_state(Arc::new(FakeIngest::failing(error_text)));
+    let app = build_router(state.clone());
+
+    let resp = app
+        .clone()
+        .oneshot(multipart_upload_request("Broken video", "bad.mp4", b"bad"))
+        .await
+        .expect("upload request");
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+
+    let processed = run_worker_once(&state).await.expect("run worker once");
+    assert!(processed);
+
+    let jobs = {
+        let guard = state.store.lock().expect("lock store");
+        guard.list_jobs(GameId(1)).expect("list jobs")
+    };
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].status, JobStatus::Failed);
+    assert_eq!(jobs[0].error.as_deref(), Some(error_text));
+
+    let detail_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/games/1")
+                .body(Body::empty())
+                .expect("build request"),
+        )
+        .await
+        .expect("game page request");
+    assert_eq!(detail_resp.status(), StatusCode::OK);
+    let html = response_text(detail_resp).await;
+    assert!(html.contains("failed"));
+    assert!(html.contains(error_text));
+}
+
+#[tokio::test]
+async fn unknown_game_returns_404() {
+    let (_dir, state) = test_state(Arc::new(FakeIngest::succeeding(10.0)));
+    let app = build_router(state);
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/games/999")
+                .body(Body::empty())
+                .expect("build request"),
+        )
+        .await
+        .expect("request succeeded");
+
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn worker_stops_promptly_on_shutdown_signal() {
+    let (_dir, state) = test_state(Arc::new(FakeIngest::succeeding(10.0)));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let handle = tokio::spawn(run_worker(state, Duration::from_secs(60), shutdown_rx));
+    tokio::task::yield_now().await;
+
+    shutdown_tx.send(true).expect("send shutdown");
+    tokio::time::timeout(Duration::from_secs(2), handle)
+        .await
+        .expect("worker should stop promptly on shutdown")
+        .expect("worker task panicked");
+}
