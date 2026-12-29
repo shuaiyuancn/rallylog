@@ -1,12 +1,14 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use http_body_util::BodyExt;
 use rallylog_core::{GameId, JobKind, JobStatus, Store};
-use rallylog_server::{AppState, Ingest, IngestOutput, build_router, run_worker_once};
+use rallylog_server::{AppState, Ingest, IngestOutput, build_router, run_worker, run_worker_once};
 use tempfile::TempDir;
+use tokio::sync::watch;
 use tower::ServiceExt;
 
 struct FakeIngest {
@@ -112,7 +114,7 @@ async fn healthz_returns_ok() {
 
 #[tokio::test]
 async fn upload_creates_game_file_and_queued_job() {
-    let (_dir, state) = test_state(Arc::new(FakeIngest::succeeding(42.5)));
+    let (dir, state) = test_state(Arc::new(FakeIngest::succeeding(42.5)));
     let app = build_router(state.clone());
 
     let video_bytes = b"fake-mp4-video-payload";
@@ -146,15 +148,23 @@ async fn upload_creates_game_file_and_queued_job() {
     };
 
     assert_eq!(game.title, "Tuesday singles");
+    let expected_original = dir.path().join("games").join("1").join("original.mp4");
     let original_path = PathBuf::from(&game.original_path);
+    assert_eq!(original_path, expected_original);
     assert!(original_path.exists(), "uploaded file should exist on disk");
-    assert_eq!(
-        original_path.file_name().and_then(|s| s.to_str()),
-        Some("original.mp4")
-    );
     assert_eq!(
         std::fs::read(&original_path).expect("read uploaded file"),
         video_bytes
+    );
+
+    let tmp_dir = dir.path().join("tmp");
+    let tmp_entries: Vec<_> = std::fs::read_dir(&tmp_dir)
+        .expect("read tmp dir")
+        .collect::<Result<_, _>>()
+        .expect("list tmp dir entries");
+    assert!(
+        tmp_entries.is_empty(),
+        "tmp dir should be empty after upload"
     );
 
     assert_eq!(jobs.len(), 1);
@@ -299,4 +309,19 @@ async fn unknown_game_returns_404() {
         .expect("request succeeded");
 
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn worker_stops_promptly_on_shutdown_signal() {
+    let (_dir, state) = test_state(Arc::new(FakeIngest::succeeding(10.0)));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let handle = tokio::spawn(run_worker(state, Duration::from_secs(60), shutdown_rx));
+    tokio::task::yield_now().await;
+
+    shutdown_tx.send(true).expect("send shutdown");
+    tokio::time::timeout(Duration::from_secs(2), handle)
+        .await
+        .expect("worker should stop promptly on shutdown")
+        .expect("worker task panicked");
 }

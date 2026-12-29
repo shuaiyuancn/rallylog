@@ -13,7 +13,7 @@ maud = "0.28"
 rallylog-core.workspace = true
 rallylog-media.workspace = true
 thiserror.workspace = true
-tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 

@@ -106,8 +106,8 @@ async fn index(State(state): State<AppState>) -> Result<Html<String>, AppError> 
 }
 
 struct UploadedVideo {
-    upload_dir: PathBuf,
-    original_path: PathBuf,
+    tmp_dir: PathBuf,
+    ext: String,
     file_stem: Option<String>,
     bytes_written: u64,
 }
@@ -119,27 +119,38 @@ async fn upload_game(
     let mut title: Option<String> = None;
     let mut uploaded: Option<UploadedVideo> = None;
 
-    while let Some(field) = multipart
-        .next_field()
-        .await
-        .map_err(|e| AppError::BadRequest(format!("invalid multipart payload: {e}")))?
-    {
-        match field.name() {
-            Some("title") => {
-                let text = field
-                    .text()
-                    .await
-                    .map_err(|e| AppError::BadRequest(format!("invalid title field: {e}")))?;
-                title = Some(text);
-            }
-            Some("video") => {
-                if let Some(prev) = uploaded.take() {
-                    let _ = tokio::fs::remove_dir_all(&prev.upload_dir).await;
+    let read_result: Result<(), AppError> = async {
+        while let Some(field) = multipart
+            .next_field()
+            .await
+            .map_err(|e| AppError::BadRequest(format!("invalid multipart payload: {e}")))?
+        {
+            match field.name() {
+                Some("title") => {
+                    let text = field
+                        .text()
+                        .await
+                        .map_err(|e| AppError::BadRequest(format!("invalid title field: {e}")))?;
+                    title = Some(text);
                 }
-                uploaded = Some(stream_video_field(&state.data_dir, field).await?);
+                Some("video") => {
+                    if let Some(prev) = uploaded.take() {
+                        let _ = tokio::fs::remove_dir_all(&prev.tmp_dir).await;
+                    }
+                    uploaded = Some(stream_video_field(&state.data_dir, field).await?);
+                }
+                _ => {}
             }
-            _ => {}
         }
+        Ok(())
+    }
+    .await;
+
+    if let Err(err) = read_result {
+        if let Some(prev) = uploaded {
+            let _ = tokio::fs::remove_dir_all(&prev.tmp_dir).await;
+        }
+        return Err(err);
     }
 
     let Some(uploaded) = uploaded else {
@@ -147,7 +158,7 @@ async fn upload_game(
     };
 
     if uploaded.bytes_written == 0 {
-        let _ = tokio::fs::remove_dir_all(&uploaded.upload_dir).await;
+        let _ = tokio::fs::remove_dir_all(&uploaded.tmp_dir).await;
         return Err(AppError::BadRequest("uploaded video is empty".to_owned()));
     }
 
@@ -156,32 +167,90 @@ async fn upload_game(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-        .or(uploaded.file_stem)
+        .or_else(|| uploaded.file_stem.clone())
         .unwrap_or_else(|| "Untitled game".to_owned());
 
-    let original_path_str = uploaded.original_path.to_string_lossy().into_owned();
+    let game_id = finalize_upload(&state, final_title, uploaded).await?;
+    Ok(Redirect::to(&format!("/games/{}", game_id.0)))
+}
+
+async fn finalize_upload(
+    state: &AppState,
+    title: String,
+    uploaded: UploadedVideo,
+) -> Result<GameId, AppError> {
     let store = Arc::clone(&state.store);
-    let db_result = tokio::task::spawn_blocking(move || -> Result<Game, StoreError> {
+    let create_result = tokio::task::spawn_blocking(move || -> Result<Game, StoreError> {
         let guard = store.lock().expect("store lock poisoned");
-        let game = guard.create_game(&final_title, &original_path_str)?;
-        guard.enqueue_job(game.id, JobKind::Ingest)?;
-        Ok(game)
+        guard.create_game(&title, "")
     })
     .await;
 
-    let game = match db_result {
+    let game = match create_result {
         Ok(Ok(game)) => game,
         Ok(Err(err)) => {
-            let _ = tokio::fs::remove_dir_all(&uploaded.upload_dir).await;
+            let _ = tokio::fs::remove_dir_all(&uploaded.tmp_dir).await;
             return Err(AppError::from(err));
         }
         Err(err) => {
-            let _ = tokio::fs::remove_dir_all(&uploaded.upload_dir).await;
+            let _ = tokio::fs::remove_dir_all(&uploaded.tmp_dir).await;
             return Err(AppError::from(err));
         }
     };
 
-    Ok(Redirect::to(&format!("/games/{}", game.id.0)))
+    let games_root = state.data_dir.join("games");
+    let final_dir = games_root.join(game.id.0.to_string());
+    let move_result: Result<(), AppError> = async {
+        tokio::fs::create_dir_all(&games_root)
+            .await
+            .map_err(|e| AppError::Internal(format!("failed to create games dir: {e}")))?;
+        tokio::fs::rename(&uploaded.tmp_dir, &final_dir)
+            .await
+            .map_err(|e| AppError::Internal(format!("failed to move upload into place: {e}")))?;
+        Ok(())
+    }
+    .await;
+
+    if let Err(err) = move_result {
+        let _ = tokio::fs::remove_dir_all(&uploaded.tmp_dir).await;
+        delete_game_best_effort(&state.store, game.id).await;
+        return Err(err);
+    }
+
+    let final_original_path = final_dir.join(format!("original.{}", uploaded.ext));
+    let final_original_str = final_original_path.to_string_lossy().into_owned();
+    let store = Arc::clone(&state.store);
+    let game_id = game.id;
+    let finish_result = tokio::task::spawn_blocking(move || -> Result<(), StoreError> {
+        let guard = store.lock().expect("store lock poisoned");
+        guard.set_game_original_path(game_id, &final_original_str)?;
+        guard.enqueue_job(game_id, JobKind::Ingest)?;
+        Ok(())
+    })
+    .await;
+
+    match finish_result {
+        Ok(Ok(())) => Ok(game_id),
+        Ok(Err(err)) => {
+            let _ = tokio::fs::remove_dir_all(&final_dir).await;
+            delete_game_best_effort(&state.store, game_id).await;
+            Err(AppError::from(err))
+        }
+        Err(err) => {
+            let _ = tokio::fs::remove_dir_all(&final_dir).await;
+            delete_game_best_effort(&state.store, game_id).await;
+            Err(AppError::from(err))
+        }
+    }
+}
+
+async fn delete_game_best_effort(store: &Arc<std::sync::Mutex<rallylog_core::Store>>, id: GameId) {
+    let store = Arc::clone(store);
+    let _ = tokio::task::spawn_blocking(move || {
+        let guard = store.lock().expect("store lock poisoned");
+        let _ = guard.delete_game(id);
+    })
+    .await;
 }
 
 async fn stream_video_field(
@@ -201,12 +270,12 @@ async fn stream_video_field(
             .map(str::to_owned)
     });
 
-    let upload_dir = data_dir.join("games").join(next_upload_id());
-    tokio::fs::create_dir_all(&upload_dir)
+    let tmp_dir = data_dir.join("tmp").join(next_upload_id());
+    tokio::fs::create_dir_all(&tmp_dir)
         .await
-        .map_err(|e| AppError::Internal(format!("failed to create upload dir: {e}")))?;
+        .map_err(|e| AppError::Internal(format!("failed to create upload temp dir: {e}")))?;
 
-    let original_path = upload_dir.join(format!("original.{ext}"));
+    let original_path = tmp_dir.join(format!("original.{ext}"));
     let write_result: Result<u64, AppError> = async {
         let mut file = tokio::fs::File::create(&original_path)
             .await
@@ -231,13 +300,13 @@ async fn stream_video_field(
 
     match write_result {
         Ok(bytes_written) => Ok(UploadedVideo {
-            upload_dir,
-            original_path,
+            tmp_dir,
+            ext,
             file_stem,
             bytes_written,
         }),
         Err(err) => {
-            let _ = tokio::fs::remove_dir_all(&upload_dir).await;
+            let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
             Err(err)
         }
     }

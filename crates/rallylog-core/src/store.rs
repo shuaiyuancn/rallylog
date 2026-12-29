@@ -117,6 +117,39 @@ impl Store {
         Ok(games)
     }
 
+    pub fn set_game_original_path(
+        &self,
+        id: GameId,
+        original_path: &str,
+    ) -> Result<(), StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE games
+             SET original_path = ?2
+             WHERE id = ?1",
+            params![id.0, original_path],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound {
+                entity: "game",
+                id: id.0,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn delete_game(&self, id: GameId) -> Result<(), StoreError> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM games WHERE id = ?1", params![id.0])?;
+        if changed == 0 {
+            return Err(StoreError::NotFound {
+                entity: "game",
+                id: id.0,
+            });
+        }
+        Ok(())
+    }
+
     pub fn set_game_media(
         &self,
         id: GameId,
@@ -207,6 +240,17 @@ impl Store {
             });
         }
         Ok(())
+    }
+
+    pub fn requeue_running_jobs(&self) -> Result<usize, StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE jobs
+             SET status = ?1,
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+             WHERE status = ?2",
+            params![JobStatus::Queued.as_str(), JobStatus::Running.as_str()],
+        )?;
+        Ok(changed)
     }
 
     pub fn list_jobs(&self, game_id: GameId) -> Result<Vec<Job>, StoreError> {
@@ -555,6 +599,76 @@ mod tests {
             Err(StoreError::NotFound {
                 entity: "job",
                 id: 999
+            })
+        ));
+    }
+
+    #[test]
+    fn requeue_running_jobs_resets_only_running_jobs() {
+        let store = Store::open_in_memory().unwrap();
+        let game = store.create_game("G1", "/v/1.mp4").unwrap();
+
+        let j_done = store.enqueue_job(game.id, JobKind::Ingest).unwrap();
+        let j_failed = store.enqueue_job(game.id, JobKind::Ingest).unwrap();
+        let j_running_1 = store.enqueue_job(game.id, JobKind::Ingest).unwrap();
+        let j_running_2 = store.enqueue_job(game.id, JobKind::Ingest).unwrap();
+        let j_queued = store.enqueue_job(game.id, JobKind::Ingest).unwrap();
+
+        assert_eq!(store.claim_next_job().unwrap().unwrap().id, j_done.id);
+        store.finish_job(j_done.id).unwrap();
+
+        assert_eq!(store.claim_next_job().unwrap().unwrap().id, j_failed.id);
+        store.fail_job(j_failed.id, "boom").unwrap();
+
+        assert_eq!(store.claim_next_job().unwrap().unwrap().id, j_running_1.id);
+        assert_eq!(store.claim_next_job().unwrap().unwrap().id, j_running_2.id);
+
+        assert_eq!(store.requeue_running_jobs().unwrap(), 2);
+        assert_eq!(store.requeue_running_jobs().unwrap(), 0);
+
+        let jobs = store.list_jobs(game.id).unwrap();
+        assert_eq!(jobs[0].status, JobStatus::Done);
+        assert_eq!(jobs[1].status, JobStatus::Failed);
+        assert_eq!(jobs[2].id, j_running_1.id);
+        assert_eq!(jobs[2].status, JobStatus::Queued);
+        assert_eq!(jobs[3].id, j_running_2.id);
+        assert_eq!(jobs[3].status, JobStatus::Queued);
+        assert_eq!(jobs[4].id, j_queued.id);
+        assert_eq!(jobs[4].status, JobStatus::Queued);
+
+        // Requeued jobs can be claimed again in FIFO order.
+        assert_eq!(store.claim_next_job().unwrap().unwrap().id, j_running_1.id);
+        assert_eq!(store.claim_next_job().unwrap().unwrap().id, j_running_2.id);
+        assert_eq!(store.claim_next_job().unwrap().unwrap().id, j_queued.id);
+        assert!(store.claim_next_job().unwrap().is_none());
+    }
+
+    #[test]
+    fn set_game_original_path_and_delete_game() {
+        let store = Store::open_in_memory().unwrap();
+        let game = store.create_game("G1", "").unwrap();
+
+        store
+            .set_game_original_path(game.id, "/data/games/1/original.mp4")
+            .unwrap();
+        let updated = store.get_game(game.id).unwrap().unwrap();
+        assert_eq!(updated.original_path, "/data/games/1/original.mp4");
+
+        store.delete_game(game.id).unwrap();
+        assert!(store.get_game(game.id).unwrap().is_none());
+
+        assert!(matches!(
+            store.set_game_original_path(game.id, "/x"),
+            Err(StoreError::NotFound {
+                entity: "game",
+                id: 1
+            })
+        ));
+        assert!(matches!(
+            store.delete_game(game.id),
+            Err(StoreError::NotFound {
+                entity: "game",
+                id: 1
             })
         ));
     }

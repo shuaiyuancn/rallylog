@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use rallylog_core::{Game, Job, JobKind, StoreError};
 use thiserror::Error;
+use tokio::sync::watch;
 use tracing::{error, info, warn};
 
 use crate::AppState;
@@ -117,14 +118,37 @@ pub async fn run_worker_once(state: &AppState) -> Result<bool, WorkerError> {
     Ok(true)
 }
 
-pub async fn run_worker(state: AppState, poll_interval: Duration) {
+pub async fn run_worker(
+    state: AppState,
+    poll_interval: Duration,
+    mut shutdown: watch::Receiver<bool>,
+) {
     loop {
+        if *shutdown.borrow() {
+            info!("worker shutting down");
+            return;
+        }
+
         match run_worker_once(&state).await {
             Ok(true) => {}
-            Ok(false) => tokio::time::sleep(poll_interval).await,
+            Ok(false) => {
+                tokio::select! {
+                    () = tokio::time::sleep(poll_interval) => {}
+                    _ = shutdown.changed() => {
+                        info!("worker shutting down");
+                        return;
+                    }
+                }
+            }
             Err(err) => {
                 error!(error = %err, "worker loop error");
-                tokio::time::sleep(poll_interval).await;
+                tokio::select! {
+                    () = tokio::time::sleep(poll_interval) => {}
+                    _ = shutdown.changed() => {
+                        info!("worker shutting down");
+                        return;
+                    }
+                }
             }
         }
     }
