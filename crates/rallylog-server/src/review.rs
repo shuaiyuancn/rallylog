@@ -57,7 +57,7 @@ impl From<tokio::task::JoinError> for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         match self {
-            Self::NotFound => (StatusCode::NOT_FOUND, "game not found").into_response(),
+            Self::NotFound => (StatusCode::NOT_FOUND, "not found").into_response(),
             Self::Invalid(why) => (StatusCode::BAD_REQUEST, why).into_response(),
             Self::Conflict => {
                 (StatusCode::CONFLICT, "the marks were changed elsewhere").into_response()
@@ -213,7 +213,15 @@ pub(crate) async fn page(
         p { a href=(game_url) { "Back to " (game.title) } }
         div #review data-game=(game_url) {
             div .player {
-                video #video src=(format!("{game_url}/video")) preload="auto" playsinline {}
+                div .screen {
+                    video #video src=(format!("{game_url}/video")) preload="auto" playsinline {}
+                    div #court hidden {
+                        svg viewBox="0 0 1 1" preserveAspectRatio="none" { polygon {} }
+                        @for corner in ["near_left", "near_right", "net_right", "net_left"] {
+                            button type="button" data-corner=(corner) aria-label=(corner.replace('_', " ")) {}
+                        }
+                    }
+                }
                 div .now {
                     strong #time { "0:00.0" }
                     span #speed { "1×" }
@@ -237,6 +245,24 @@ pub(crate) async fn page(
                     (button("merge", "Join with next", "M"))
                     (button("remove", "Delete", "Del"))
                 }
+                div #answering .controls hidden {
+                    span { "Suggestion:" }
+                    (button("confirm", "Correct", "Y"))
+                    (button("reject", "Not a rally", "N"))
+                    (button("next", "Next", "J"))
+                }
+                div .controls {
+                    button #mark-court type="button" data-action="mark-court" disabled { "Suggest rallies" }
+                    span #searching role="status" {}
+                }
+                div #marking .controls hidden {
+                    span {
+                        "Drag the dots to the corners of the near half: two on the baseline, "
+                        "and two on the floor where the outer sidelines meet the net."
+                    }
+                    button type="button" data-action="save-court" { "Find rallies" }
+                    button type="button" data-action="cancel-court" { "Cancel" }
+                }
                 p .hint {
                     "Left and Right move 5 seconds (Shift: 1 second, Ctrl: 1 minute). "
                     "Comma and full stop move one frame. Up and Down change the speed."
@@ -244,6 +270,7 @@ pub(crate) async fn page(
             }
             div .marks {
                 h2 { span #count { "0" } " rallies" }
+                p #left .hint {}
                 ol #list {}
             }
         }

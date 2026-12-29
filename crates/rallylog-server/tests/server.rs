@@ -6,7 +6,10 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use http_body_util::BodyExt;
 use rallylog_core::{GameId, JobKind, JobStatus, Store};
-use rallylog_server::{AppState, Ingest, IngestOutput, build_router, run_worker, run_worker_once};
+use rallylog_detect::{Court, Suggestion};
+use rallylog_server::{
+    AppState, Detect, Ingest, IngestOutput, build_router, run_worker, run_worker_once,
+};
 use tempfile::TempDir;
 use tokio::sync::watch;
 use tower::ServiceExt;
@@ -408,4 +411,103 @@ async fn review_needs_a_ready_video() {
         .await
         .expect("review page");
     assert_eq!(resp.status(), StatusCode::OK);
+}
+
+/// Suggests one rally, or fails if the court starts at the left edge.
+struct FakeDetect;
+
+impl Detect for FakeDetect {
+    fn detect(&self, proxy: &Path, court: &Court) -> Result<Vec<Suggestion>, String> {
+        assert!(proxy.exists(), "the proxy should exist on disk");
+        if court.near_left[0] == 0.0 {
+            return Err("nobody there".to_owned());
+        }
+        Ok(vec![Suggestion {
+            start_s: 3.0,
+            end_s: 8.5,
+            probability: 0.75,
+        }])
+    }
+}
+
+async fn put(app: &axum::Router, uri: &str, body: serde_json::Value) -> StatusCode {
+    let request = Request::put(uri)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .expect("request");
+    app.clone().oneshot(request).await.expect("put").status()
+}
+
+async fn suggestions(app: &axum::Router, game: i64) -> serde_json::Value {
+    let resp = app
+        .clone()
+        .oneshot(get_request(&format!("/games/{game}/suggestions")))
+        .await
+        .expect("list suggestions");
+    assert_eq!(resp.status(), StatusCode::OK);
+    serde_json::from_str(&response_text(resp).await).expect("json")
+}
+
+#[tokio::test]
+async fn marking_the_court_leads_to_suggestions() {
+    let (_dir, state) = test_state(Arc::new(FakeIngest::succeeding(60.0)));
+    let state = state.with_detect(Arc::new(FakeDetect));
+    let app = build_router(state.clone());
+    for title in ["First", "Second"] {
+        app.clone()
+            .oneshot(multipart_upload_request(title, "game.mp4", b"video"))
+            .await
+            .expect("upload request");
+        run_worker_once(&state).await.expect("run worker once");
+    }
+    let court = |left: f64| {
+        serde_json::json!({
+            "near_left": [left, 0.95],
+            "near_right": [0.9, 0.95],
+            "net_right": [0.65, 0.7],
+            "net_left": [0.35, 0.7],
+        })
+    };
+
+    let before = suggestions(&app, 1).await;
+    assert_eq!(before["search"], serde_json::Value::Null);
+    assert_eq!(before["last_court"], serde_json::Value::Null);
+
+    let uri = "/games/1/court";
+    assert_eq!(put(&app, uri, court(0.8)).await, StatusCode::ACCEPTED);
+    assert_eq!(put(&app, uri, court(1.5)).await, StatusCode::BAD_REQUEST);
+    let missing = put(&app, "/games/9/court", court(0.1)).await;
+    assert_eq!(missing, StatusCode::NOT_FOUND);
+    assert_eq!(put(&app, uri, court(0.1)).await, StatusCode::ACCEPTED);
+    assert_eq!(suggestions(&app, 1).await["search"], "queued");
+
+    assert!(run_worker_once(&state).await.expect("run worker once"));
+    let found = suggestions(&app, 1).await;
+    assert_eq!(found["search"], "done");
+    assert_eq!(found["court"], court(0.1));
+    assert_eq!(found["candidates"][0]["start_s"], 3.0);
+    assert_eq!(found["candidates"][0]["probability"], 0.75);
+    assert_eq!(found["candidates"][0]["rejected"], false);
+    // Suggestions are not rallies until the user confirms them.
+    assert_eq!(saved(&app).await, serde_json::json!([]));
+
+    let id = &found["candidates"][0]["id"];
+    let no = serde_json::json!({"rejected": true});
+    let answered = put(&app, &format!("/games/1/suggestions/{id}"), no.clone()).await;
+    assert_eq!(answered, StatusCode::NO_CONTENT);
+    let other_game = put(&app, &format!("/games/2/suggestions/{id}"), no).await;
+    assert_eq!(other_game, StatusCode::NOT_FOUND);
+    assert_eq!(
+        suggestions(&app, 1).await["candidates"][0]["rejected"],
+        true
+    );
+
+    // The next game starts from the same corners, and says why a search failed.
+    assert_eq!(suggestions(&app, 2).await["last_court"], court(0.1));
+    let status = put(&app, "/games/2/court", court(0.0)).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    run_worker_once(&state).await.expect("run worker once");
+    let failed = suggestions(&app, 2).await;
+    assert_eq!(failed["search"], "failed");
+    assert_eq!(failed["error"], "nobody there");
 }

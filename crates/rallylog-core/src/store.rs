@@ -4,13 +4,14 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use thiserror::Error;
 
 use crate::model::{
-    Game, GameId, Job, JobId, JobKind, JobStatus, NewRally, Outcome, Rally, RallyId, ServeCourt,
-    Side,
+    CandidateId, Game, GameId, Job, JobId, JobKind, JobStatus, NewRally, NewRallyCandidate,
+    Outcome, Rally, RallyCandidate, RallyId, ServeCourt, Side,
 };
 
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../migrations/0001_init.sql")),
     (2, include_str!("../migrations/0002_drop_audio_path.sql")),
+    (3, include_str!("../migrations/0003_rally_candidates.sql")),
 ];
 
 #[derive(Debug, Error)]
@@ -325,6 +326,135 @@ impl Store {
             rallies.push(row?.try_into()?);
         }
         Ok(rallies)
+    }
+
+    /// The corners of the near half, as the JSON given to [`Self::set_court`].
+    pub fn get_court(&self, id: GameId) -> Result<Option<String>, StoreError> {
+        let court = self
+            .conn
+            .query_row(
+                "SELECT court FROM games WHERE id = ?1",
+                params![id.0],
+                |row| row.get(0),
+            )
+            .optional()?;
+        court.ok_or(StoreError::NotFound {
+            entity: "game",
+            id: id.0,
+        })
+    }
+
+    /// The corners of the newest other game that has them.
+    pub fn latest_court(&self, except: GameId) -> Result<Option<String>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT court FROM games
+                 WHERE court IS NOT NULL AND id <> ?1
+                 ORDER BY id DESC
+                 LIMIT 1",
+                params![except.0],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    /// Stores the corners and queues a search for rallies with them.
+    pub fn set_court(&self, id: GameId, court: &str) -> Result<(), StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let changed = tx.execute(
+            "UPDATE games SET court = ?2 WHERE id = ?1",
+            params![id.0, court],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound {
+                entity: "game",
+                id: id.0,
+            });
+        }
+        // A search that has not started yet will use the new corners.
+        tx.execute(
+            "INSERT INTO jobs (game_id, kind, status)
+             SELECT ?1, ?2, ?3
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM jobs WHERE game_id = ?1 AND kind = ?2 AND status = ?3
+             )",
+            params![id.0, JobKind::Detect.as_str(), JobStatus::Queued.as_str()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Replaces the suggestions of a game. Rejected ones stay, and nothing that
+    /// overlaps them is suggested again.
+    pub fn replace_candidates(
+        &self,
+        game_id: GameId,
+        candidates: &[NewRallyCandidate],
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM rally_candidates WHERE game_id = ?1 AND rejected = 0",
+            params![game_id.0],
+        )?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO rally_candidates (game_id, start_s, end_s, probability)
+                 SELECT ?1, ?2, ?3, ?4
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM rally_candidates
+                     WHERE game_id = ?1 AND rejected = 1 AND start_s < ?3 AND end_s > ?2
+                 )",
+            )?;
+            for candidate in candidates {
+                stmt.execute(params![
+                    game_id.0,
+                    candidate.start_s,
+                    candidate.end_s,
+                    candidate.probability,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_candidates(&self, game_id: GameId) -> Result<Vec<RallyCandidate>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, start_s, end_s, probability, rejected
+             FROM rally_candidates
+             WHERE game_id = ?1
+             ORDER BY start_s ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![game_id.0], |row| {
+            Ok(RallyCandidate {
+                id: CandidateId(row.get(0)?),
+                start_s: row.get(1)?,
+                end_s: row.get(2)?,
+                probability: row.get(3)?,
+                rejected: row.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn set_candidate_rejected(
+        &self,
+        game_id: GameId,
+        id: CandidateId,
+        rejected: bool,
+    ) -> Result<(), StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE rally_candidates SET rejected = ?3 WHERE id = ?2 AND game_id = ?1",
+            params![game_id.0, id.0, rejected],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound {
+                entity: "suggestion",
+                id: id.0,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -772,5 +902,94 @@ mod tests {
                 id: 999
             })
         ));
+    }
+
+    #[test]
+    fn upgrade_from_v2_keeps_jobs() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("v2.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(MIGRATIONS[0].1).unwrap();
+            conn.execute_batch(MIGRATIONS[1].1).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (
+                     version    INTEGER PRIMARY KEY,
+                     applied_at TEXT NOT NULL DEFAULT ''
+                 );
+                 INSERT INTO schema_migrations (version) VALUES (1), (2);
+                 INSERT INTO games (title, original_path) VALUES ('Old', '/v/o.mp4');
+                 INSERT INTO jobs (id, game_id, kind, status, error)
+                 VALUES (7, 1, 'ingest', 'failed', 'boom');",
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(&db_path).unwrap();
+        let jobs = store.list_jobs(GameId(1)).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].id, JobId(7));
+        assert_eq!(jobs[0].error.as_deref(), Some("boom"));
+        let detect = store.enqueue_job(GameId(1), JobKind::Detect).unwrap();
+        assert_eq!(detect.id, JobId(8));
+    }
+
+    #[test]
+    fn marking_the_court_queues_one_search() {
+        let store = Store::open_in_memory().unwrap();
+        let first = store.create_game("G1", "/v/1.mp4").unwrap().id;
+        let second = store.create_game("G2", "/v/2.mp4").unwrap().id;
+        assert_eq!(store.get_court(first).unwrap(), None);
+        assert_eq!(store.latest_court(second).unwrap(), None);
+
+        store.set_court(first, "a").unwrap();
+        store.set_court(first, "b").unwrap();
+        assert_eq!(store.get_court(first).unwrap().as_deref(), Some("b"));
+        assert_eq!(store.latest_court(second).unwrap().as_deref(), Some("b"));
+        assert_eq!(store.latest_court(first).unwrap(), None);
+        assert_eq!(store.list_jobs(first).unwrap().len(), 1);
+
+        // A search that is already running may have read the old corners.
+        store.claim_next_job().unwrap().unwrap();
+        store.set_court(first, "c").unwrap();
+        assert_eq!(store.list_jobs(first).unwrap().len(), 2);
+
+        assert!(matches!(
+            store.set_court(GameId(999), "a"),
+            Err(StoreError::NotFound { entity: "game", .. })
+        ));
+        assert!(store.get_court(GameId(999)).is_err());
+    }
+
+    #[test]
+    fn a_new_search_replaces_suggestions_but_not_rejections() {
+        let store = Store::open_in_memory().unwrap();
+        let game = store.create_game("G1", "/v/1.mp4").unwrap().id;
+        let other = store.create_game("G2", "/v/2.mp4").unwrap().id;
+        let candidate = |start_s, end_s| NewRallyCandidate {
+            start_s,
+            end_s,
+            probability: 0.5,
+        };
+        let times = || -> Vec<(f64, bool)> {
+            let found = store.list_candidates(game).unwrap();
+            found.iter().map(|c| (c.start_s, c.rejected)).collect()
+        };
+
+        store
+            .replace_candidates(game, &[candidate(20.0, 25.0), candidate(1.0, 5.0)])
+            .unwrap();
+        assert_eq!(times(), [(1.0, false), (20.0, false)]);
+
+        let first = store.list_candidates(game).unwrap()[0].id;
+        assert!(store.set_candidate_rejected(other, first, true).is_err());
+        store.set_candidate_rejected(game, first, true).unwrap();
+        store
+            .replace_candidates(game, &[candidate(2.0, 6.0), candidate(30.0, 35.0)])
+            .unwrap();
+        assert_eq!(times(), [(1.0, true), (30.0, false)]);
+
+        store.set_candidate_rejected(game, first, false).unwrap();
+        assert_eq!(times(), [(1.0, false), (30.0, false)]);
     }
 }
