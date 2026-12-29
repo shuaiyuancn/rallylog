@@ -1,35 +1,50 @@
 # rallylog plan
 
-rallylog is a Windows command-line tool, written in Rust, that turns a fixed-camera badminton recording into a rally log, statistics and a report showing where points are lost.
+rallylog is a Rust service on the home server hs that turns a fixed-camera recording of one half of a badminton court into a rally log, statistics and a report showing where the tracked player loses points.
+
+## Scope
+
+- The camera sees one half of the court, the tracked player's half, from behind the baseline. Nothing in the pipeline depends on the far half or the opponent.
+- One player is tracked. Every observation carries a player id and the tracker returns a list of players, so doubles adds rows and a second track without a schema change.
+- Where the player's shots land is out of frame. Win and loss are counted from the serve alone: whoever serves the next rally won the previous one. A repeat serve from the same service court is a let and scores nothing. The last rally of a game has no next serve, so its winner is inferred from the running score: the game can only end on a rally won by a player at game point. The user is asked only at 29-29, where both players are at game point, or when the recording stops before the game ends.
 
 ## Input and output
 
-Input is one video per game, filmed from behind the baseline with the whole court in frame (1080p/60 from a DJI Action 2 is the reference case).
+Input is one video per game, uploaded in the browser (1080p/60 from a DJI Action 2 is the reference case).
 
 Output:
 
 - a rallies-only video with dead time removed
-- a SQLite database with one row per rally: start, end, winner, ending type, last shot, court zone, confidence
-- an HTML report with counts, court heatmaps and links that jump to each rally
+- a SQLite database with one row per rally: start, end, outcome, how it ended, last shot, court zone, confidence
+- a web report with counts, a half-court heatmap and links that jump to each rally
 - a short written summary of the two or three most common ways points were lost
+
+## Hosting on hs
+
+hs runs Ubuntu 24.04 with 12 cores, 15 GB of RAM, AMD integrated graphics (Lucienne), Docker 29 and 94 GB of free disk.
+
+- rallylog runs as a Docker Compose service: an axum web server and a job worker. Any machine on the network, Windows included, uses it through the browser to upload, calibrate, review and read reports.
+- The integrated GPU decodes and encodes video through VAAPI. Model inference runs on the CPU with ONNX Runtime, because the integrated GPU has no practical inference runtime.
+- Jobs are queued and may run slower than real time. Pose runs at about 10 fps on a 720p proxy, and tracking one player keeps that affordable.
+- Disk is the tight resource. The proxy is deleted once the report is built, and originals follow a retention setting.
 
 ## Pipeline
 
-1. Ingest. ffmpeg probes the file and writes a 720p/30 proxy plus a mono audio track. All analysis runs on the proxy.
-2. Court calibration. The user clicks the four court corners once per video, and the tool computes a homography from image to court coordinates. A vision model can propose the corners later; the click stays as the fallback.
-3. Rally segmentation, local. Racket hits show up as sharp audio onsets, and rallies show up as sustained player motion. Combining the two gives rally start and end times with no API cost.
-4. Player tracking, local. A pose model in ONNX Runtime finds each player's feet, and the homography maps them to court positions. This gives heatmaps, distance covered and time to return to base.
-5. Rally labelling, API. For each rally, the last six seconds go to a video model with a JSON schema: winner, ending type (winner, forced error, unforced error), last shot, zone, confidence, one sentence of reasoning.
-6. Review. Labels under a confidence threshold go into a review queue that the user corrects. Corrections are stored and reused as few-shot examples.
-7. Report. Aggregate in SQL, render HTML, cut the rallies-only video with ffmpeg.
+1. Upload and ingest. ffmpeg probes the file and writes a 720p/30 proxy plus a mono audio track. All analysis runs on the proxy.
+2. Calibration. The user clicks the four corners of the near half once per video (two baseline corners and the two points where the sidelines meet the net), and the tool computes a homography from image to half-court coordinates.
+3. Rally segmentation, local. Racket hits from both players are audible as sharp onsets, and the tracked player's sustained motion marks a rally. Combining the two gives start and end times with no API cost.
+4. Player tracking, local. A pose model finds the feet of the person inside the calibrated half, and the homography maps them to court positions. This gives the heatmap, distance covered and time to return to base.
+5. Rally labelling, API. The last six seconds of a rally and the first four of the next go to a video model with a JSON schema: who serves the next rally and from which service court, how the rally ended on the near side, the player's last shot, zone, confidence, one sentence of reasoning. The server decides the outcome, and the ending description is kept only to explain it. Once player tracking exists, the tracked player's position and swing at the first hit confirm the server locally.
+6. Review. Labels under a confidence threshold go into a review queue in the web UI. Corrections are stored and reused as few-shot examples.
+7. Report. Aggregate in SQL, render the report, cut the rallies-only video with ffmpeg.
 
 ## Where API models fit
 
-Local models handle per-frame work, because sending every frame to an API is slow and expensive and the default 1 fps sampling misses the shuttle. API models handle the judgments that need understanding of the game.
+Local models handle per-frame work, because sending every frame to an API is slow and expensive and the default 1 fps sampling misses the shuttle. With CPU-only inference on hs, API models take every judgment that needs understanding of the game.
 
 | Task | Model | Why |
 | --- | --- | --- |
-| Rally ending labels | Gemini video input | Accepts clips directly and returns structured JSON. At 70 tokens per frame, a six-second clip at 5 fps is about 2,000 input tokens, so an 80-rally game is under 200k. |
+| Rally labels | Gemini video input | Accepts clips directly and returns structured JSON. At 70 tokens per frame, a ten-second clip at 5 fps is about 3,500 input tokens, so an 80-rally game is under 300k. |
 | Confidence scoring and routing | Jev (TypeSafe AI) | Returns typed decisions with calibrated probabilities, which is what the review threshold needs. It takes text, so it scores the features and Gemini's label for each rally. |
 | Clip labelling, alternative | VideoJev | A video model from the same family. I found no hosted API for it, so it stays an option until one exists. |
 | Written summary | Any text model | Reads the aggregated stats and a few sample rallies. |
@@ -42,20 +57,21 @@ Before trusting any numbers, hand-label two full games and measure rally boundar
 
 ## Rust stack
 
-These are candidates to confirm in milestone 0: `clap` for the CLI, `ffmpeg-sidecar` to drive ffmpeg, `ort` for ONNX Runtime with DirectML, `rusqlite` for storage, `reqwest` and `serde` for API calls, `askama` or `maud` for the report. A desktop review UI (egui or Tauri) comes after the CLI works.
+These are candidates to confirm in milestone 0: `axum` and `tokio` for the server and worker, the ffmpeg CLI with VAAPI for video, `ort` for ONNX Runtime on CPU, `rusqlite` for storage, `reqwest` and `serde` for API calls, `askama` or `maud` for server-rendered pages.
 
 ## Milestones
 
-- M0: repo skeleton, ingest, proxy and audio extraction
-- M1: rally segmentation, rallies-only export, manual labelling to CSV
-- M2: Gemini labelling, SQLite, HTML report
-- M3: court calibration, player tracking, heatmaps
+- M0: repo skeleton, Docker Compose on hs, upload, ingest with a VAAPI proxy
+- M1: rally segmentation, rallies-only export, manual labelling in the web UI
+- M2: Gemini labelling, win/loss from next serve, report
+- M3: half-court calibration, player tracking, heatmap
 - M4: review queue, Jev confidence routing, comparison across sessions
-- M5: shuttle tracking with a TrackNet-style model (experimental, since amateur footage is the known weak case)
+- M5: doubles (second track, per-player stats)
+- M6: shuttle tracking with a TrackNet-style model (experimental, since amateur footage is the known weak case)
 
 ## Open questions
 
-- Singles, doubles or both? Doubles makes tracking and labelling much harder.
-- Is there a GPU on the analysis machine?
+- I assumed the camera covers the tracked player's own half, filmed from behind. Is that right?
 - Is uploading match clips to a third-party API acceptable when other players are in frame?
+- Does the web UI need to be reachable from outside the home network?
 - Monthly API budget.
