@@ -102,7 +102,6 @@ pub struct Game {
     pub title: String,
     pub original_path: String,
     pub proxy_path: Option<String>,
-    pub audio_path: Option<String>,
     pub duration_s: Option<f64>,
     pub created_at: String,
 }

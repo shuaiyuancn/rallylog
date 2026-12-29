@@ -35,7 +35,6 @@ pub struct MediaInfo {
     pub width: u32,
     pub height: u32,
     pub fps: f64,
-    pub has_audio: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -144,30 +143,6 @@ pub fn proxy_args(
     args
 }
 
-/// Build the `ffmpeg` argument list for extracting a 16 kHz mono WAV track.
-#[must_use]
-pub fn audio_args(input: &Path, output_wav: &Path) -> Vec<OsString> {
-    vec![
-        OsString::from("-nostdin"),
-        OsString::from("-hide_banner"),
-        OsString::from("-loglevel"),
-        OsString::from("error"),
-        OsString::from("-y"),
-        OsString::from("-i"),
-        input.as_os_str().to_os_string(),
-        OsString::from("-vn"),
-        OsString::from("-ac"),
-        OsString::from("1"),
-        OsString::from("-ar"),
-        OsString::from("16000"),
-        OsString::from("-c:a"),
-        OsString::from("pcm_s16le"),
-        OsString::from("-f"),
-        OsString::from("wav"),
-        output_wav.as_os_str().to_os_string(),
-    ]
-}
-
 #[derive(Deserialize)]
 struct FfprobeOutput {
     #[serde(default)]
@@ -248,17 +223,11 @@ pub fn parse_probe_json(json: &str) -> Result<MediaInfo, MediaError> {
         .or_else(|| video.duration.as_deref().and_then(parse_duration))
         .ok_or_else(|| MediaError::InvalidProbeOutput("missing or invalid duration".to_owned()))?;
 
-    let has_audio = parsed
-        .streams
-        .iter()
-        .any(|s| s.codec_type.as_deref() == Some("audio"));
-
     Ok(MediaInfo {
         duration_s,
         width,
         height,
         fps,
-        has_audio,
     })
 }
 
@@ -315,12 +284,6 @@ pub fn make_proxy(input: &Path, output: &Path, opts: &ProxyOptions) -> Result<()
             Ok(())
         }
     }
-}
-
-/// Extract a 16 kHz mono WAV audio track from `input`.
-pub fn extract_audio(input: &Path, output_wav: &Path) -> Result<(), MediaError> {
-    run_tool(FFMPEG, &audio_args(input, output_wav))?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -431,37 +394,7 @@ mod tests {
     }
 
     #[test]
-    fn audio_args_builds_16khz_mono_wav_command() {
-        let args = to_strings(&audio_args(
-            Path::new("/in/game.mp4"),
-            Path::new("/out/audio.wav"),
-        ));
-        assert_eq!(
-            args,
-            vec![
-                "-nostdin",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-y",
-                "-i",
-                "/in/game.mp4",
-                "-vn",
-                "-ac",
-                "1",
-                "-ar",
-                "16000",
-                "-c:a",
-                "pcm_s16le",
-                "-f",
-                "wav",
-                "/out/audio.wav",
-            ]
-        );
-    }
-
-    #[test]
-    fn parse_probe_fractional_fps_with_audio() {
+    fn parse_probe_fractional_fps_ignores_other_streams() {
         let fixture = r#"{
             "streams": [
                 {
@@ -492,13 +425,12 @@ mod tests {
         let info = parse_probe_json(fixture).expect("should parse valid ffprobe json");
         assert_eq!(info.width, 1920);
         assert_eq!(info.height, 1080);
-        assert!(info.has_audio);
         assert!((info.duration_s - 612.345).abs() < 1e-6);
         assert!((info.fps - (60000.0 / 1001.0)).abs() < 1e-6);
     }
 
     #[test]
-    fn parse_probe_without_audio_and_fallback_fields() {
+    fn parse_probe_video_only_and_fallback_fields() {
         let fixture = r#"{
             "streams": [
                 {
@@ -519,7 +451,6 @@ mod tests {
         let info = parse_probe_json(fixture).expect("should parse video-only fixture");
         assert_eq!(info.width, 1280);
         assert_eq!(info.height, 720);
-        assert!(!info.has_audio);
         assert!((info.duration_s - 45.5).abs() < 1e-6);
         assert!((info.fps - 30.0).abs() < 1e-6);
     }

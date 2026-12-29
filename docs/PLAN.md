@@ -10,7 +10,7 @@ rallylog is a Rust service on the home server hs that turns a fixed-camera recor
 
 ## Input and output
 
-Input is one video per game, uploaded in the browser (1080p/60 from a DJI Action 2 is the reference case).
+Input is one video per game, uploaded in the browser (1080p/60 from a DJI Action 2 is the reference case). Only the picture is used: files without an audio track are accepted, and any audio track is ignored.
 
 Output:
 
@@ -30,9 +30,9 @@ hs runs Ubuntu 24.04 with 12 cores, 15 GB of RAM, AMD integrated graphics (Lucie
 
 ## Pipeline
 
-1. Upload and ingest. ffmpeg probes the file and writes a 720p/30 proxy plus a mono audio track. All analysis runs on the proxy.
+1. Upload and ingest. ffmpeg probes the file and writes a silent 720p/30 proxy. All analysis runs on the proxy.
 2. Calibration. The user clicks the four corners of the near half once per video (two baseline corners and the two points where the sidelines meet the net), and the tool computes a homography from image to half-court coordinates.
-3. Rally segmentation, local. Racket hits from both players are audible as sharp onsets, and the tracked player's sustained motion marks a rally. Combining the two gives start and end times with no API cost.
+3. Rally segmentation, local. Start and end times come from the video alone, with no API cost. The detection method is still to be designed.
 4. Player tracking, local. A pose model finds the feet of the person inside the calibrated half, and the homography maps them to court positions. This gives the heatmap, distance covered and time to return to base.
 5. Rally labelling, API. The last six seconds of a rally and the first four of the next go to a video model with a JSON schema: who serves the next rally and from which service court, how the rally ended on the near side, the player's last shot, zone, confidence, one sentence of reasoning. The server decides the outcome, and the ending description is kept only to explain it. Once player tracking exists, the tracked player's position and swing at the first hit confirm the server locally.
 6. Review. Labels under a confidence threshold go into a review queue in the web UI. Corrections are stored and reused as few-shot examples.
