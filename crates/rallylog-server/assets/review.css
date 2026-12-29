@@ -1,0 +1,23 @@
+body { max-width: 1500px; }
+#review { display: grid; grid-template-columns: minmax(0, 1fr) 19rem; gap: 1.5rem; }
+@media (max-width: 900px) { #review { grid-template-columns: minmax(0, 1fr); } }
+#video { display: block; width: 100%; max-height: 62vh; background: #000; }
+.now { display: flex; gap: 1rem; align-items: baseline; margin: 0.5rem 0; min-height: 1.6rem; }
+#time { font-size: 1.2rem; font-variant-numeric: tabular-nums; min-width: 5.5rem; }
+#message { flex: 1; color: #b00020; }
+#saved { color: #555; }
+#saved.bad { color: #b00020; font-weight: 600; }
+.strip { position: relative; height: 2.2rem; margin-bottom: 0.5rem; overflow: hidden; background: #e8e8e8; cursor: pointer; touch-action: none; }
+.strip div { position: absolute; top: 0; bottom: 0; pointer-events: none; }
+.strip .rally { background: #5b8fd6; border-right: 1px solid #fff; box-sizing: border-box; min-width: 2px; }
+.strip .rally.selected { background: #1f4e96; }
+.strip .open { background: #f0b04a; }
+.strip .playhead { width: 2px; margin-left: -1px; background: #d0021b; }
+.controls { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; margin-bottom: 0.5rem; }
+.controls button { padding: 0.35rem 0.6rem; font: inherit; cursor: pointer; }
+kbd { font-size: 0.8em; color: #555; }
+.hint { color: #555; font-size: 0.9rem; }
+.marks h2 { margin-top: 0; }
+#list { max-height: 75vh; overflow-y: auto; margin: 0; padding: 0; list-style: none; }
+#list button { display: flex; justify-content: space-between; width: 100%; padding: 0.35rem 0.6rem; border: 0; border-bottom: 1px solid #ddd; background: none; font: inherit; font-variant-numeric: tabular-nums; text-align: left; cursor: pointer; }
+#list button.selected { background: #1f4e96; color: #fff; }

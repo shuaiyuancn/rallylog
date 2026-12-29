@@ -1,0 +1,275 @@
+//! The page where the user marks rallies by hand, and the requests it makes.
+
+use std::sync::Arc;
+
+use axum::Json;
+use axum::extract::{Path, Request, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{Html, IntoResponse, Response};
+use maud::{Html as MaudHtml, html};
+use rallylog_core::{Game, GameId, NewRally, Rally, Store, StoreError};
+use serde::{Deserialize, Serialize};
+use tower::ServiceExt;
+use tower_http::services::ServeFile;
+
+use crate::AppState;
+use crate::web::{AppError, layout};
+
+const STYLE: MaudHtml = MaudHtml::from_already_escaped_const(include_str!("../assets/review.css"));
+const SCRIPT: MaudHtml = MaudHtml::from_already_escaped_const(include_str!("../assets/review.js"));
+
+/// Marks closer than this are the same mark. The page rounds to milliseconds.
+const SAME_MARK_S: f64 = 0.000_5;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub(crate) struct Mark {
+    start_s: f64,
+    end_s: f64,
+}
+
+/// An edit made in the browser. `before` is what the page believes is stored,
+/// so a page left open in another tab cannot overwrite newer marks.
+#[derive(Debug, Deserialize)]
+pub(crate) struct SaveMarks {
+    before: Vec<Mark>,
+    after: Vec<Mark>,
+}
+
+pub(crate) enum ApiError {
+    NotFound,
+    Invalid(&'static str),
+    Conflict,
+    Internal(String),
+}
+
+impl From<StoreError> for ApiError {
+    fn from(err: StoreError) -> Self {
+        Self::Internal(err.to_string())
+    }
+}
+
+impl From<tokio::task::JoinError> for ApiError {
+    fn from(err: tokio::task::JoinError) -> Self {
+        Self::Internal(err.to_string())
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::NotFound => (StatusCode::NOT_FOUND, "game not found").into_response(),
+            Self::Invalid(why) => (StatusCode::BAD_REQUEST, why).into_response(),
+            Self::Conflict => {
+                (StatusCode::CONFLICT, "the marks were changed elsewhere").into_response()
+            }
+            Self::Internal(err) => {
+                tracing::error!(error = %err, "rally request failed");
+                StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            }
+        }
+    }
+}
+
+async fn load_game(state: &AppState, id: i64) -> Result<Game, AppError> {
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || {
+        let guard = store.lock().expect("store lock poisoned");
+        guard.get_game(GameId(id))
+    })
+    .await??
+    .ok_or_else(|| AppError::NotFound(format!("Game {id} not found.")))
+}
+
+pub(crate) async fn video(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    request: Request,
+) -> Result<Response, AppError> {
+    let proxy = load_game(&state, id)
+        .await?
+        .proxy_path
+        .ok_or_else(|| AppError::NotFound("The video is not ready yet.".to_owned()))?;
+    let Ok(response) = ServeFile::new(proxy).oneshot(request).await;
+    let mut response = response.into_response();
+    if response.status().is_success() {
+        // The file keeps the extension it was uploaded with, which may be .mov.
+        response
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
+    }
+    Ok(response)
+}
+
+pub(crate) async fn list_rallies(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<Vec<Mark>>, ApiError> {
+    let store = Arc::clone(&state.store);
+    let rallies = tokio::task::spawn_blocking(move || {
+        let guard = store.lock().expect("store lock poisoned");
+        stored_rallies(&guard, GameId(id))
+    })
+    .await??;
+    Ok(Json(
+        rallies
+            .iter()
+            .map(|r| Mark {
+                start_s: r.start_s,
+                end_s: r.end_s,
+            })
+            .collect(),
+    ))
+}
+
+pub(crate) async fn save_rallies(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(edit): Json<SaveMarks>,
+) -> Result<StatusCode, ApiError> {
+    check(&edit.after).map_err(ApiError::Invalid)?;
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || {
+        // Held from the comparison to the write, so no other edit gets between.
+        let guard = store.lock().expect("store lock poisoned");
+        let stored = stored_rallies(&guard, GameId(id))?;
+        if same(&stored, &edit.after) {
+            // A retry after the answer to the first attempt was lost.
+            return Ok(StatusCode::NO_CONTENT);
+        }
+        if !same(&stored, &edit.before) {
+            return Err(ApiError::Conflict);
+        }
+        guard.insert_rallies(GameId(id), &merge(&stored, &edit.after))?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await?
+}
+
+fn stored_rallies(store: &Store, id: GameId) -> Result<Vec<Rally>, ApiError> {
+    if store.get_game(id)?.is_none() {
+        return Err(ApiError::NotFound);
+    }
+    Ok(store.list_rallies(id)?)
+}
+
+fn check(marks: &[Mark]) -> Result<(), &'static str> {
+    // Written so that NaN fails too.
+    if !marks
+        .iter()
+        .all(|m| m.start_s >= 0.0 && m.end_s > m.start_s)
+    {
+        return Err("a rally has to end after it starts");
+    }
+    if marks.windows(2).any(|w| w[1].start_s < w[0].end_s) {
+        return Err("rallies have to be in order and cannot overlap");
+    }
+    Ok(())
+}
+
+fn is_at(rally: &Rally, mark: &Mark) -> bool {
+    (rally.start_s - mark.start_s).abs() < SAME_MARK_S
+        && (rally.end_s - mark.end_s).abs() < SAME_MARK_S
+}
+
+fn same(stored: &[Rally], marks: &[Mark]) -> bool {
+    stored.len() == marks.len() && stored.iter().zip(marks).all(|(r, m)| is_at(r, m))
+}
+
+/// Numbers the marks. A rally whose times did not change keeps its labels.
+fn merge(stored: &[Rally], marks: &[Mark]) -> Vec<NewRally> {
+    (1..)
+        .zip(marks)
+        .map(|(index, mark)| {
+            let old = stored.iter().find(|r| is_at(r, mark));
+            NewRally {
+                index,
+                start_s: mark.start_s,
+                end_s: mark.end_s,
+                server: old.and_then(|r| r.server),
+                serve_court: old.and_then(|r| r.serve_court),
+                outcome: old.and_then(|r| r.outcome),
+            }
+        })
+        .collect()
+}
+
+pub(crate) async fn page(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Html<String>, AppError> {
+    let game = load_game(&state, id).await?;
+    let game_url = format!("/games/{id}");
+    if game.proxy_path.is_none() {
+        return Err(AppError::NotFound(
+            "The video is not ready yet. Try again when its job is done.".to_owned(),
+        ));
+    }
+
+    let button = |action: &str, label: &str, key: &str| {
+        html! { button type="button" data-action=(action) { (label) " " kbd { (key) } } }
+    };
+    let body = html! {
+        style { (STYLE) }
+        p { a href=(game_url) { "Back to " (game.title) } }
+        div #review data-game=(game_url) {
+            div .player {
+                video #video src=(format!("{game_url}/video")) preload="auto" playsinline {}
+                div .now {
+                    strong #time { "0:00.0" }
+                    span #speed { "1×" }
+                    span #message role="status" {}
+                    span #saved role="status" { "Loading" }
+                }
+                div #whole .strip title="The whole game. Click to jump." {}
+                div #near .strip title="One minute around the current position. Click to jump." {}
+                div .controls {
+                    (button("play", "Play", "Space"))
+                    (button("start", "Rally starts", "S"))
+                    (button("end", "Rally ends", "E"))
+                    (button("split", "Split here", "X"))
+                    (button("undo", "Undo", "Ctrl+Z"))
+                }
+                div .controls {
+                    span { "Selected rally:" }
+                    (button("replay", "Replay", "Enter"))
+                    (button("set-start", "Start here", "["))
+                    (button("set-end", "End here", "]"))
+                    (button("merge", "Join with next", "M"))
+                    (button("remove", "Delete", "Del"))
+                }
+                p .hint {
+                    "Left and Right move 5 seconds (Shift: 1 second, Ctrl: 1 minute). "
+                    "Comma and full stop move one frame. Up and Down change the speed."
+                }
+            }
+            div .marks {
+                h2 { span #count { "0" } " rallies" }
+                ol #list {}
+            }
+        }
+        script { (SCRIPT) }
+    };
+    Ok(Html(
+        layout(&format!("Mark rallies: {}", game.title), &body).into_string(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mark(start_s: f64, end_s: f64) -> Mark {
+        Mark { start_s, end_s }
+    }
+
+    #[test]
+    fn marks_must_be_ordered_and_apart() {
+        assert!(check(&[]).is_ok());
+        assert!(check(&[mark(0.0, 5.0), mark(5.0, 9.0)]).is_ok());
+        assert!(check(&[mark(5.0, 5.0)]).is_err());
+        assert!(check(&[mark(-1.0, 5.0)]).is_err());
+        assert!(check(&[mark(f64::NAN, 5.0)]).is_err());
+        assert!(check(&[mark(0.0, 5.0), mark(4.0, 9.0)]).is_err());
+        assert!(check(&[mark(6.0, 9.0), mark(0.0, 5.0)]).is_err());
+    }
+}

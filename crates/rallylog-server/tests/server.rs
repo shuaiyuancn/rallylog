@@ -316,3 +316,96 @@ async fn worker_stops_promptly_on_shutdown_signal() {
         .expect("worker should stop promptly on shutdown")
         .expect("worker task panicked");
 }
+
+/// A game whose video is ready, with ten bytes standing in for it.
+async fn ready_game() -> (TempDir, axum::Router) {
+    let (dir, state) = test_state(Arc::new(FakeIngest::succeeding(60.0)));
+    let app = build_router(state.clone());
+    app.clone()
+        .oneshot(multipart_upload_request("Marked", "game.mp4", b"video"))
+        .await
+        .expect("upload request");
+    run_worker_once(&state).await.expect("run worker once");
+    (dir, app)
+}
+
+fn get_request(uri: &str) -> Request<Body> {
+    Request::get(uri).body(Body::empty()).expect("request")
+}
+
+async fn save(app: &axum::Router, before: &str, after: &str) -> StatusCode {
+    let request = Request::put("/games/1/rallies")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(format!(
+            r#"{{"before":{before},"after":{after}}}"#
+        )))
+        .expect("request");
+    app.clone().oneshot(request).await.expect("save").status()
+}
+
+async fn saved(app: &axum::Router) -> serde_json::Value {
+    let resp = app
+        .clone()
+        .oneshot(get_request("/games/1/rallies"))
+        .await
+        .expect("list rallies");
+    assert_eq!(resp.status(), StatusCode::OK);
+    serde_json::from_str(&response_text(resp).await).expect("json")
+}
+
+#[tokio::test]
+async fn video_is_served_in_ranges() {
+    let (_dir, app) = ready_game().await;
+    let mut request = get_request("/games/1/video");
+    request
+        .headers_mut()
+        .insert(header::RANGE, "bytes=5-".parse().expect("header"));
+    let resp = app.oneshot(request).await.expect("video request");
+    assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(resp.headers()[header::CONTENT_TYPE], "video/mp4");
+    assert_eq!(resp.headers()[header::CONTENT_RANGE], "bytes 5-9/10");
+    assert_eq!(response_text(resp).await, "proxy");
+}
+
+#[tokio::test]
+async fn marks_are_saved_and_stale_pages_cannot_overwrite_them() {
+    const ONE: &str = r#"[{"start_s":1.234,"end_s":5.678}]"#;
+    const TWO: &str = r#"[{"start_s":1.234,"end_s":5.678},{"start_s":9.0,"end_s":12.5}]"#;
+    let (_dir, app) = ready_game().await;
+    assert_eq!(saved(&app).await, serde_json::json!([]));
+
+    assert_eq!(save(&app, "[]", ONE).await, StatusCode::NO_CONTENT);
+    assert_eq!(save(&app, ONE, TWO).await, StatusCode::NO_CONTENT);
+    let two: serde_json::Value = serde_json::from_str(TWO).expect("json");
+    assert_eq!(saved(&app).await, two);
+
+    // The same save again, as when its answer was lost.
+    assert_eq!(save(&app, ONE, TWO).await, StatusCode::NO_CONTENT);
+    // A page that never saw the second rally.
+    assert_eq!(save(&app, ONE, "[]").await, StatusCode::CONFLICT);
+    // Overlapping rallies.
+    let overlap = r#"[{"start_s":1,"end_s":5},{"start_s":4,"end_s":6}]"#;
+    assert_eq!(save(&app, TWO, overlap).await, StatusCode::BAD_REQUEST);
+    assert_eq!(saved(&app).await, two);
+}
+
+#[tokio::test]
+async fn review_needs_a_ready_video() {
+    let (_dir, state) = test_state(Arc::new(FakeIngest::succeeding(10.0)));
+    let app = build_router(state.clone());
+    app.clone()
+        .oneshot(multipart_upload_request("Marked", "game.mp4", b"video"))
+        .await
+        .expect("upload request");
+    for uri in ["/games/1/review", "/games/1/video", "/games/2/rallies"] {
+        let resp = app.clone().oneshot(get_request(uri)).await.expect("get");
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{uri}");
+    }
+
+    run_worker_once(&state).await.expect("run worker once");
+    let resp = app
+        .oneshot(get_request("/games/1/review"))
+        .await
+        .expect("review page");
+    assert_eq!(resp.status(), StatusCode::OK);
+}

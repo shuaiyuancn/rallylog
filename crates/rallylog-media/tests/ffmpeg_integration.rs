@@ -61,11 +61,14 @@ fn check_probe_and_proxy(with_audio: bool) {
     assert!((info.fps - 60.0).abs() < 0.5);
     assert!((info.duration_s - 1.0).abs() < 0.5);
 
+    assert!(!info.is_proxy, "1080p60 needs a proxy");
+
     make_proxy(&input, &proxy, &ProxyOptions::default()).expect("make proxy");
     let proxy_info = probe(&proxy).expect("probe proxy");
     assert_eq!(proxy_info.width, 1280);
     assert_eq!(proxy_info.height, 720);
     assert!((proxy_info.fps - 30.0).abs() < 0.5);
+    assert!(proxy_info.is_proxy, "a proxy should not be encoded again");
     assert!(!has_audio_stream(&proxy));
 }
 

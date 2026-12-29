@@ -10,7 +10,7 @@ rallylog is a Rust service on the home server hs that turns a fixed-camera recor
 
 ## Input and output
 
-Input is one video per game, uploaded in the browser (1080p/60 from a DJI Action 2 is the reference case). Only the picture is used: files without an audio track are accepted, and any audio track is ignored.
+Input is one video per game, uploaded in the browser (1080p/60 from a DJI Action 2 is the reference case). Only the picture is used: files without an audio track are accepted, and any audio track is ignored. A file that already is a small copy (MP4, H.264, at most 720 lines and 30 fps) is used as it is, so the full-size original can stay on the PC that recorded it.
 
 Output:
 
@@ -30,9 +30,9 @@ hs runs Ubuntu 24.04 with 12 cores, 15 GB of RAM, AMD integrated graphics (Lucie
 
 ## Pipeline
 
-1. Upload and ingest. ffmpeg probes the file and writes a silent 720p/30 proxy. All analysis runs on the proxy.
+1. Upload and ingest. ffmpeg probes the file and writes a silent 720p/30 proxy, unless the upload already is one. All analysis runs on the proxy.
 2. Calibration. The user clicks the four corners of the near half once per video (two baseline corners and the two points where the sidelines meet the net), and the tool computes a homography from image to half-court coordinates.
-3. Rally segmentation, local. Start and end times come from the video alone, with no API cost. The detection method is still to be designed.
+3. Rally segmentation, local. Start and end times come from the video alone, with no API cost. A pose model follows the player inside the calibrated half at about 10 fps, and each moment is scored as play or break from position, speed and stance. Runs of play become suggested rallies, each with the probability that it is exactly one rally with both ends within a second. The first scores come from hand-set rules; a small model trained on hs from the user's confirmed games replaces them. Only rallies the user marked or confirmed are stored in `rallies`.
 4. Player tracking, local. A pose model finds the feet of the person inside the calibrated half, and the homography maps them to court positions. This gives the heatmap, distance covered and time to return to base.
 5. Rally labelling, API. The last six seconds of a rally and the first four of the next go to a video model with a JSON schema: who serves the next rally and from which service court, how the rally ended on the near side, the player's last shot, zone, confidence, one sentence of reasoning. The server decides the outcome, and the ending description is kept only to explain it. Once player tracking exists, the tracked player's position and swing at the first hit confirm the server locally.
 6. Review. Labels under a confidence threshold go into a review queue in the web UI. Corrections are stored and reused as few-shot examples.
@@ -62,9 +62,13 @@ These are candidates to confirm in milestone 0: `axum` and `tokio` for the serve
 ## Milestones
 
 - M0: repo skeleton, Docker Compose on hs, upload, ingest with a VAAPI proxy
-- M1: rally segmentation, rallies-only export, manual labelling in the web UI
+- M1: rally segmentation, in this order:
+  1. a review page for marking rallies by hand, whose marks on two full games become the test set
+  2. half-court calibration, player tracking and rule-based suggestions, measured on that set
+  3. learned probabilities and bulk confirmation
+  4. export of single rallies and of the rallies-only video
 - M2: Gemini labelling, win/loss from next serve, report
-- M3: half-court calibration, player tracking, heatmap
+- M3: heatmap, distance covered and time to return to base from the player tracks
 - M4: review queue, Jev confidence routing, comparison across sessions
 - M5: doubles (second track, per-player stats)
 - M6: shuttle tracking with a TrackNet-style model (experimental, since amateur footage is the known weak case)
