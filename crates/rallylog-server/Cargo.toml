@@ -1,0 +1,15 @@
+[package]
+name = "rallylog-server"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "rallylog"
+path = "src/main.rs"
+
+[dependencies]
+rallylog-core.workspace = true
+rallylog-media.workspace = true
+
+[lints]
+workspace = true
