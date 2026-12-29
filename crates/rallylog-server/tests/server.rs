@@ -409,3 +409,59 @@ async fn review_needs_a_ready_video() {
         .expect("review page");
     assert_eq!(resp.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn a_game_can_be_renamed() {
+    let (_dir, app) = ready_game().await;
+    let rename = |uri: &str, body: &'static str| {
+        Request::post(uri)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(body))
+            .expect("request")
+    };
+    for (uri, body, status) in [
+        ("/games/1/title", "title=+", StatusCode::BAD_REQUEST),
+        ("/games/9/title", "title=x", StatusCode::NOT_FOUND),
+        ("/games/1/title", "title=A+%3Cb%3E", StatusCode::SEE_OTHER),
+    ] {
+        let resp = app.clone().oneshot(rename(uri, body)).await.expect("post");
+        assert_eq!(resp.status(), status, "{uri} {body}");
+    }
+    let resp = app.oneshot(get_request("/games/1")).await.expect("get");
+    assert!(response_text(resp).await.contains("A &lt;b&gt;"));
+}
+
+#[tokio::test]
+async fn summaries_follow_the_marks() {
+    let (_dir, app) = ready_game().await;
+    let page = async |uri: &str| {
+        let resp = app.clone().oneshot(get_request(uri)).await.expect("get");
+        assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+        response_text(resp).await
+    };
+    assert!(
+        page("/games/1/summary")
+            .await
+            .contains("No rallies are marked yet")
+    );
+    assert!(
+        page("/summary")
+            .await
+            .contains("No session has marked rallies yet")
+    );
+
+    let marks = r#"[{"start_s":2,"end_s":8},{"start_s":20,"end_s":30.5}]"#;
+    assert_eq!(save(&app, "[]", marks).await, StatusCode::NO_CONTENT);
+    let session = page("/games/1/summary").await;
+    assert!(session.contains("/games/1/video#t=20.000,30.500"));
+    assert!(session.contains("12.0 s"), "the rest");
+    assert!(session.contains("only partly marked"));
+    assert!(page("/summary").await.contains("Marked"));
+    assert!(page("/").await.contains("2 (summary)"));
+
+    let missing = app
+        .oneshot(get_request("/games/9/summary"))
+        .await
+        .expect("get");
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+}

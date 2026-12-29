@@ -1,5 +1,6 @@
 pub mod ingest;
 mod review;
+mod summary;
 pub mod web;
 pub mod worker;
 

@@ -1,0 +1,8 @@
+#drop { border: 2px dashed #999; border-radius: 8px; padding: 1.5rem; text-align: center; }
+#drop.over { border-color: #1f4e96; background: #eef4fc; }
+#uploads { list-style: none; margin: 1rem 0; padding: 0; }
+#uploads li { display: flex; flex-wrap: wrap; gap: 0.25rem 1rem; align-items: center; padding: 0.4rem 0; border-bottom: 1px solid #ddd; }
+#uploads .name { flex: 1 1 14rem; overflow-wrap: anywhere; }
+#uploads .state { color: #555; }
+#uploads .bad { color: #b00020; }
+#uploads progress { width: 10rem; }
