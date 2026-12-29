@@ -477,14 +477,6 @@ fn render_game(game: &Game, jobs: &[Job]) -> MaudHtml {
                         "-"
                     }
                 }
-                dt { "Audio" }
-                dd {
-                    @if let Some(audio) = &game.audio_path {
-                        code { (audio) }
-                    } @else {
-                        "-"
-                    }
-                }
             }
             section {
                 h3 { "Jobs" }

@@ -8,7 +8,10 @@ use crate::model::{
     Side,
 };
 
-const MIGRATIONS: &[(i64, &str)] = &[(1, include_str!("../migrations/0001_init.sql"))];
+const MIGRATIONS: &[(i64, &str)] = &[
+    (1, include_str!("../migrations/0001_init.sql")),
+    (2, include_str!("../migrations/0002_drop_audio_path.sql")),
+];
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -83,7 +86,7 @@ impl Store {
             .query_row(
                 "INSERT INTO games (title, original_path)
                  VALUES (?1, ?2)
-                 RETURNING id, title, original_path, proxy_path, audio_path, duration_s, created_at",
+                 RETURNING id, title, original_path, proxy_path, duration_s, created_at",
                 params![title, original_path],
                 row_to_game,
             )
@@ -93,7 +96,7 @@ impl Store {
     pub fn get_game(&self, id: GameId) -> Result<Option<Game>, StoreError> {
         self.conn
             .query_row(
-                "SELECT id, title, original_path, proxy_path, audio_path, duration_s, created_at
+                "SELECT id, title, original_path, proxy_path, duration_s, created_at
                  FROM games
                  WHERE id = ?1",
                 params![id.0],
@@ -105,7 +108,7 @@ impl Store {
 
     pub fn list_games(&self) -> Result<Vec<Game>, StoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, title, original_path, proxy_path, audio_path, duration_s, created_at
+            "SELECT id, title, original_path, proxy_path, duration_s, created_at
              FROM games
              ORDER BY created_at DESC, id DESC",
         )?;
@@ -154,14 +157,13 @@ impl Store {
         &self,
         id: GameId,
         proxy_path: Option<&str>,
-        audio_path: Option<&str>,
         duration_s: Option<f64>,
     ) -> Result<(), StoreError> {
         let changed = self.conn.execute(
             "UPDATE games
-             SET proxy_path = ?2, audio_path = ?3, duration_s = ?4
+             SET proxy_path = ?2, duration_s = ?3
              WHERE id = ?1",
-            params![id.0, proxy_path, audio_path, duration_s],
+            params![id.0, proxy_path, duration_s],
         )?;
         if changed == 0 {
             return Err(StoreError::NotFound {
@@ -332,9 +334,8 @@ fn row_to_game(row: &Row<'_>) -> rusqlite::Result<Game> {
         title: row.get(1)?,
         original_path: row.get(2)?,
         proxy_path: row.get(3)?,
-        audio_path: row.get(4)?,
-        duration_s: row.get(5)?,
-        created_at: row.get(6)?,
+        duration_s: row.get(4)?,
+        created_at: row.get(5)?,
     })
 }
 
@@ -480,6 +481,32 @@ mod tests {
     }
 
     #[test]
+    fn upgrade_from_v1_drops_audio_path_and_keeps_games() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("v1.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(MIGRATIONS[0].1).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (
+                     version    INTEGER PRIMARY KEY,
+                     applied_at TEXT NOT NULL DEFAULT ''
+                 );
+                 INSERT INTO schema_migrations (version) VALUES (1);
+                 INSERT INTO games (title, original_path, proxy_path, audio_path, duration_s)
+                 VALUES ('Old', '/v/o.mp4', '/v/p.mp4', '/v/audio.wav', 12.5);",
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(&db_path).unwrap();
+        let game = store.get_game(GameId(1)).unwrap().unwrap();
+        assert_eq!(game.title, "Old");
+        assert_eq!(game.proxy_path.as_deref(), Some("/v/p.mp4"));
+        assert_eq!(game.duration_s, Some(12.5));
+    }
+
+    #[test]
     fn create_get_and_list_games_newest_first() {
         let store = Store::open_in_memory().unwrap();
 
@@ -501,26 +528,17 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         let game = store.create_game("Game", "/v/orig.mp4").unwrap();
         assert_eq!(game.proxy_path, None);
-        assert_eq!(game.audio_path, None);
         assert_eq!(game.duration_s, None);
 
         store
-            .set_game_media(
-                game.id,
-                Some("/v/proxy.mp4"),
-                Some("/v/audio.wav"),
-                Some(1234.5),
-            )
+            .set_game_media(game.id, Some("/v/proxy.mp4"), Some(1234.5))
             .unwrap();
 
         let updated = store.get_game(game.id).unwrap().unwrap();
         assert_eq!(updated.proxy_path.as_deref(), Some("/v/proxy.mp4"));
-        assert_eq!(updated.audio_path.as_deref(), Some("/v/audio.wav"));
         assert_eq!(updated.duration_s, Some(1234.5));
 
-        let err = store
-            .set_game_media(GameId(999), None, None, None)
-            .unwrap_err();
+        let err = store.set_game_media(GameId(999), None, None).unwrap_err();
         assert!(matches!(
             err,
             StoreError::NotFound {

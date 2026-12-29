@@ -5,7 +5,6 @@ use rallylog_media::{Hwaccel, ProxyOptions};
 #[derive(Debug, Clone, PartialEq)]
 pub struct IngestOutput {
     pub proxy_path: PathBuf,
-    pub audio_path: Option<PathBuf>,
     pub duration_s: f64,
 }
 
@@ -37,18 +36,8 @@ impl Ingest for MediaIngest {
         rallylog_media::make_proxy(original, &proxy_path, &opts)
             .map_err(|e| format!("proxy failed: {e}"))?;
 
-        let audio_path = if info.has_audio {
-            let path = dir.join("audio.wav");
-            rallylog_media::extract_audio(original, &path)
-                .map_err(|e| format!("audio extract failed: {e}"))?;
-            Some(path)
-        } else {
-            None
-        };
-
         Ok(IngestOutput {
             proxy_path,
-            audio_path,
             duration_s: info.duration_s,
         })
     }

@@ -84,16 +84,7 @@ pub async fn run_worker_once(state: &AppState) -> Result<bool, WorkerError> {
         match ingest_result {
             Ok(output) => {
                 let proxy_str = output.proxy_path.to_string_lossy().into_owned();
-                let audio_str = output
-                    .audio_path
-                    .as_ref()
-                    .map(|p| p.to_string_lossy().into_owned());
-                guard.set_game_media(
-                    game_id,
-                    Some(&proxy_str),
-                    audio_str.as_deref(),
-                    Some(output.duration_s),
-                )?;
+                guard.set_game_media(game_id, Some(&proxy_str), Some(output.duration_s))?;
                 guard.finish_job(job_id)?;
             }
             Err(err) => {

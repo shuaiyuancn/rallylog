@@ -35,12 +35,9 @@ impl Ingest for FakeIngest {
         match &self.result {
             Ok(duration_s) => {
                 let proxy_path = dir.join("proxy.mp4");
-                let audio_path = dir.join("audio.wav");
                 std::fs::write(&proxy_path, b"fake-proxy").map_err(|e| e.to_string())?;
-                std::fs::write(&audio_path, b"fake-audio").map_err(|e| e.to_string())?;
                 Ok(IngestOutput {
                     proxy_path,
-                    audio_path: Some(audio_path),
                     duration_s: *duration_s,
                 })
             }
@@ -226,17 +223,11 @@ async fn worker_marks_job_done_and_sets_media_paths() {
         .expect("parent dir")
         .to_path_buf();
     let expected_proxy = original_dir.join("proxy.mp4");
-    let expected_audio = original_dir.join("audio.wav");
     assert_eq!(
         game.proxy_path.as_deref(),
         Some(expected_proxy.to_string_lossy().as_ref())
     );
-    assert_eq!(
-        game.audio_path.as_deref(),
-        Some(expected_audio.to_string_lossy().as_ref())
-    );
     assert!(expected_proxy.exists());
-    assert!(expected_audio.exists());
 
     let detail_resp = app
         .oneshot(
