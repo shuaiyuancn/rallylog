@@ -11,7 +11,7 @@ use rallylog_detect::FPS;
 use crate::summary::{Rally, median, number};
 
 /// Metres from the left sideline and from the baseline.
-type Place = [f64; 2];
+pub(crate) type Place = [f64; 2];
 
 /// The near half in metres, to the outer lines.
 const WIDTH_M: f64 = 6.1;
@@ -20,6 +20,9 @@ const SHORT_SERVICE_M: f64 = 4.72;
 /// Frames looked at together to drop jumps, and then to smooth.
 const DROP: usize = 5;
 const SMOOTH: usize = 7;
+/// Frames before and after the start of a rally in which the player is ready.
+const BEFORE: usize = 9;
+const AFTER: usize = 3;
 /// A rally is measured if the player was seen in at least this share of it.
 const MIN_SEEN: f64 = 0.7;
 /// Going this far from the middle counts as leaving it, and coming this close
@@ -58,6 +61,8 @@ pub(crate) struct Run {
     /// Average over the rally, in metres a second.
     pub speed: f64,
     pub top_speed: f64,
+    /// Where the player was at the end.
+    pub end: Place,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -115,6 +120,26 @@ impl Movement {
         let inside = |p: &&Place| (0..2).all(|axis| p[axis] >= from[axis] && p[axis] < to[axis]);
         number(self.places.iter().filter(inside).count()) / number(self.places.len())
     }
+}
+
+/// Where the player stood just before `start_s`, if they were seen.
+pub(crate) fn before(track: &[Option<Place>], start_s: f64) -> Option<Place> {
+    let start = frame(start_s);
+    let frames = start.saturating_sub(BEFORE)..(start + AFTER).min(track.len());
+    let seen: Vec<Place> = track.get(frames)?.iter().flatten().copied().collect();
+    if seen.len() < AFTER {
+        return None;
+    }
+    let middle = |axis: usize| median(&seen.iter().map(|p| p[axis]).collect::<Vec<_>>());
+    Some([middle(0)?, middle(1)?])
+}
+
+/// The third between the baseline and the short service line (0 is the back
+/// one), and whether it is the right half.
+pub(crate) fn part(place: Place) -> (usize, bool) {
+    let third = SHORT_SERVICE_M / 3.0;
+    let row = usize::from(place[1] >= third) + usize::from(place[1] >= 2.0 * third);
+    (row, place[0] >= WIDTH_M / 2.0)
 }
 
 #[expect(
@@ -187,6 +212,7 @@ fn run(path: &[Place]) -> Run {
         distance_m,
         speed: distance_m / number(steps.len()) * FPS,
         top_speed: steps.iter().copied().fold(0.0, f64::max) * FPS,
+        end: path[path.len() - 1],
     }
 }
 
@@ -305,6 +331,7 @@ mod tests {
             start_s,
             end_s,
             suggested: false,
+            ending: None,
         }
     }
 

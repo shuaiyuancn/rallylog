@@ -11,11 +11,12 @@ use std::sync::Arc;
 use axum::extract::{Path, RawQuery, State};
 use axum::response::Html;
 use maud::{Html as MaudHtml, html};
-use rallylog_core::{Game, GameId, Store, StoreError};
+use rallylog_core::{Ending, Game, GameId, Store, StoreError};
 use tracing::warn;
 
 use crate::AppState;
 use crate::movement::{self, Movement, Track};
+use crate::points::{self, Points};
 use crate::web::{AppError, layout};
 
 const STYLE: MaudHtml = MaudHtml::from_already_escaped_const(include_str!("../assets/summary.css"));
@@ -29,7 +30,7 @@ const NOTABLE_CHANGE: f64 = 0.2;
 /// How many sessions a comparison between sessions needs before the latest one.
 const FEWEST_EARLIER: usize = 3;
 /// Upper ends of the length groups, in seconds. The last group is open.
-const LENGTH_GROUPS: [f64; 3] = [5.0, 10.0, 20.0];
+pub(crate) const LENGTH_GROUPS: [f64; 3] = [5.0, 10.0, 20.0];
 
 /// How suggestions compared with the rallies the user marked in two games, each
 /// scored by a model trained on the other.
@@ -42,10 +43,12 @@ pub(crate) struct Rally {
     pub start_s: f64,
     pub end_s: f64,
     pub suggested: bool,
+    /// How it ended, if the user said so.
+    pub ending: Option<Ending>,
 }
 
 impl Rally {
-    fn length(&self) -> f64 {
+    pub(crate) fn length(&self) -> f64 {
         self.end_s - self.start_s
     }
 }
@@ -59,6 +62,7 @@ pub(crate) fn rallies(store: &Store, id: GameId) -> Result<Vec<Rally>, StoreErro
             start_s: r.start_s,
             end_s: r.end_s,
             suggested: false,
+            ending: r.ending,
         })
         .collect();
     let suggested: Vec<Rally> = store
@@ -69,6 +73,7 @@ pub(crate) fn rallies(store: &Store, id: GameId) -> Result<Vec<Rally>, StoreErro
             start_s: c.start_s,
             end_s: c.end_s,
             suggested: true,
+            ending: None,
         })
         .collect();
     Ok(combine(marked, &suggested))
@@ -192,6 +197,8 @@ struct Stats {
     speed_halves: Option<Halves>,
     /// `None` without a track.
     movement: Option<Movement>,
+    /// Who won what. `None` if neither the track nor the user can say.
+    points: Option<Points>,
 }
 
 impl Stats {
@@ -218,6 +225,7 @@ impl Stats {
             length_halves: halves(&lengths),
             rest_halves: halves(&rests),
             speed_halves: movement.as_ref().and_then(|m| halves(&m.speeds())),
+            points: Points::new(rallies, track, movement.as_ref()),
             movement,
             lengths,
         })
@@ -229,6 +237,10 @@ impl Stats {
 
     fn median_return_s(&self) -> Option<f64> {
         median(&self.movement.as_ref()?.returns_s)
+    }
+
+    fn won_percent(&self) -> Option<f64> {
+        self.points.as_ref()?.all().percent()
     }
 
     fn incomplete(&self) -> bool {
@@ -276,6 +288,10 @@ fn speed(v: f64) -> String {
     format!("{v:.2} m/s")
 }
 
+pub(crate) fn percent(share: f64) -> String {
+    format!("{share:.0}%")
+}
+
 fn metres(m: f64) -> String {
     format!("{m:.0} m")
 }
@@ -290,7 +306,7 @@ fn clock(s: f64) -> String {
     format!("{:.0}:{:02.0}", (total / 60.0).floor(), total % 60.0)
 }
 
-fn group_label(i: usize) -> String {
+pub(crate) fn group_label(i: usize) -> String {
     match (
         i.checked_sub(1).map(|b| LENGTH_GROUPS[b]),
         LENGTH_GROUPS.get(i),
@@ -303,7 +319,7 @@ fn group_label(i: usize) -> String {
 }
 
 /// Opens the browser's own player on just this rally.
-fn rally_url(id: GameId, rally: &Rally) -> String {
+pub(crate) fn rally_url(id: GameId, rally: &Rally) -> String {
     format!(
         "/games/{}/video#t={:.3},{:.3}",
         id.0, rally.start_s, rally.end_s
@@ -425,6 +441,9 @@ pub(crate) async fn session_page(
         h2 { "Summary: " (game.title) }
         @if let Some(stats) = stats {
             (render_session(&game, &found, &stats))
+            @if let Some(points) = &stats.points {
+                (points::render(points, game.id))
+            }
             @if let Some(movement) = &stats.movement {
                 (render_movement(movement, &stats))
             } @else if game.proxy_path.is_some() {
@@ -437,7 +456,7 @@ pub(crate) async fn session_page(
                 }
             }
             h3 { "All rallies" }
-            div .wide { (rally_table(game.id, &found, stats.movement.as_ref())) }
+            div .wide { (rally_table(game.id, &found, &stats)) }
         } @else {
             p { "There are no rallies yet." }
             @if game.proxy_path.is_some() {
@@ -502,6 +521,9 @@ fn render_session(game: &Game, rallies: &[Rally], stats: &Stats) -> MaudHtml {
             }
         }
         dl .tiles {
+            @if let Some((label, score)) = stats.points.as_ref().map(Points::score) {
+                div { dt { (label) } dd { (score) } }
+            }
             div { dt { "Rallies" } dd { (count) } }
             div { dt { "Time in play" } dd { (clock(stats.play_s)) } }
             div { dt { "Median rally" } dd { (seconds(stats.median_length_s)) } }
@@ -580,13 +602,17 @@ fn render_movement(movement: &Movement, stats: &Stats) -> MaudHtml {
     }
 }
 
-fn rally_table(id: GameId, rallies: &[Rally], movement: Option<&Movement>) -> MaudHtml {
+fn rally_table(id: GameId, rallies: &[Rally], stats: &Stats) -> MaudHtml {
+    let movement = stats.movement.as_ref();
     let run = |i: usize| movement.and_then(|m| m.runs[i]);
     html! {
         table {
             thead {
                 tr {
                     th .n { "Rally" } th .n { "Starts at" } th .n { "Length" } th .n { "Rest after" }
+                    @if stats.points.is_some() {
+                        th { "Server" } th { "Result" } th .n { "Score" }
+                    }
                     @if movement.is_some() {
                         th .n { "Distance" } th .n { "Average speed" } th .n { "Top speed" }
                     }
@@ -605,6 +631,7 @@ fn rally_table(id: GameId, rallies: &[Rally], movement: Option<&Movement>) -> Ma
                             @if let Some(next) = rallies.get(i + 1) { (seconds(next.start_s - rally.end_s)) }
                             @else { "-" }
                         }
+                        @if let Some(points) = &stats.points { (points.cells(i)) }
                         @if movement.is_some() {
                             td .n { (or_dash(run(i).map(|r| r.distance_m), metres)) }
                             td .n { (or_dash(run(i).map(|r| r.speed), speed)) }
@@ -783,6 +810,12 @@ fn render_across(
                 h3 { "Median rest, in seconds" }
                 (bar_chart("Median rest in seconds, by session", 420.0, &bars(|s| s.median_rest_s, seconds)))
             }
+            @if shown.iter().any(|s| s.stats.won_percent().is_some()) {
+                div {
+                    h3 { "Points won, in percent" }
+                    (bar_chart("Points won in percent, by session", 420.0, &bars(Stats::won_percent, percent)))
+                }
+            }
             @if shown.iter().any(|s| s.stats.movement.is_some()) {
                 div {
                     h3 { "Median speed in rallies, in m/s" }
@@ -795,6 +828,7 @@ fn render_across(
             }
         }
         @if unchecked > 0 { (legend("Not fully checked yet")) }
+        (points::render_across(&shown.iter().filter_map(|s| s.stats.points.as_ref()).collect::<Vec<_>>()))
         (session_table(sessions, is_chosen))
     }
 }
@@ -807,7 +841,7 @@ fn session_table(sessions: &[Session], is_chosen: &dyn Fn(&Session) -> bool) -> 
                     thead {
                         tr {
                             th { "Include" } th .n { "No." } th { "Session" } th .n { "Rallies" }
-                            th .n { "To check" } th .n { "In play" } th .n { "Median rally" } th .n { "Longest" } th .n { "Median rest" }
+                            th .n { "To check" } th .n { "Score" } th .n { "Points won" } th .n { "In play" } th .n { "Median rally" } th .n { "Longest" } th .n { "Median rest" }
                             th .n { "Distance" } th .n { "Median speed" } th .n { "Back to middle" }
                         }
                     }
@@ -825,6 +859,8 @@ fn session_table(sessions: &[Session], is_chosen: &dyn Fn(&Session) -> bool) -> 
                                 }
                                 td .n { (s.stats.lengths.len()) }
                                 td .n { (s.stats.unchecked) }
+                                td .n { (s.stats.points.as_ref().map_or_else(|| "-".to_owned(), |p| p.score().1)) }
+                                td .n { (or_dash(s.stats.won_percent(), percent)) }
                                 td .n { (clock(s.stats.play_s)) }
                                 td .n { (seconds(s.stats.median_length_s)) }
                                 td .n { (seconds(s.stats.lengths[s.stats.longest])) }
@@ -858,6 +894,7 @@ mod tests {
                     start_s,
                     end_s: start_s + length,
                     suggested: false,
+                    ending: None,
                 }
             })
             .collect()
@@ -940,6 +977,7 @@ mod tests {
             start_s,
             end_s,
             suggested,
+            ending: None,
         };
         let marked = vec![rally(10.0, 20.0, false), rally(40.0, 50.0, false)];
         let suggested = [

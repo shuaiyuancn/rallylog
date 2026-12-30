@@ -31,3 +31,6 @@ kbd { font-size: 0.8em; color: #555; }
 .strip .suggestion.selected { background: #f3d59c; border-color: #a86a00; }
 #list button.suggestion { color: #555; font-style: italic; }
 #list button.suggestion.selected { background: #f3d59c; color: #000; }
+#list button { flex-wrap: wrap; }
+#list button span:nth-child(4) { flex-basis: 100%; font-size: 0.85rem; opacity: 0.75; }
+#list button span:nth-child(4):empty { display: none; }

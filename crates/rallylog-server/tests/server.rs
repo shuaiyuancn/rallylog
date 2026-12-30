@@ -372,8 +372,8 @@ async fn video_is_served_in_ranges() {
 
 #[tokio::test]
 async fn marks_are_saved_and_stale_pages_cannot_overwrite_them() {
-    const ONE: &str = r#"[{"start_s":1.234,"end_s":5.678}]"#;
-    const TWO: &str = r#"[{"start_s":1.234,"end_s":5.678},{"start_s":9.0,"end_s":12.5}]"#;
+    const ONE: &str = r#"[{"start_s":1.234,"end_s":5.678,"ending":null}]"#;
+    const TWO: &str = r#"[{"start_s":1.234,"end_s":5.678,"ending":null},{"start_s":9.0,"end_s":12.5,"ending":"out"}]"#;
     let (_dir, app) = ready_game().await;
     assert_eq!(saved(&app).await, serde_json::json!([]));
 
@@ -657,6 +657,16 @@ async fn rallies_are_found_without_asking() {
     assert!(page(summary).await.contains("Provisional"));
     let confirmed = r#"[{"start_s":3.0,"end_s":8.5}]"#;
     assert_eq!(save(&app, "[]", confirmed).await, StatusCode::NO_CONTENT);
+
+    // The user's answer to how the rally ended is stored with its times.
+    let tagged = r#"[{"start_s":3.0,"end_s":8.5,"ending":"net"}]"#;
+    assert_eq!(save(&app, confirmed, tagged).await, StatusCode::NO_CONTENT);
+    assert_eq!(saved(&app).await[0]["ending"], "net");
+    let outdated = r#"[{"start_s":3.0,"end_s":9.0}]"#;
+    assert_eq!(save(&app, confirmed, outdated).await, StatusCode::CONFLICT);
+    let tagged_page = page(summary).await;
+    assert!(tagged_page.contains("Lost: you hit the net"));
+    assert!(tagged_page.contains("0–1"));
     assert!(!page(summary).await.contains("Provisional"));
     assert!(page("/summary").await.contains("/summary?game=1\""));
 

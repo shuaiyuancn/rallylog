@@ -99,6 +99,55 @@ impl Outcome {
     }
 }
 
+/// How a rally ended, from the `Near` player's perspective.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Ending {
+    Winner,
+    TheirMistake,
+    TheirWinner,
+    Net,
+    Out,
+    Let,
+}
+
+impl Ending {
+    pub const ALL: [Self; 6] = [
+        Self::Winner,
+        Self::TheirMistake,
+        Self::TheirWinner,
+        Self::Net,
+        Self::Out,
+        Self::Let,
+    ];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Winner => "winner",
+            Self::TheirMistake => "their_mistake",
+            Self::TheirWinner => "their_winner",
+            Self::Net => "net",
+            Self::Out => "out",
+            Self::Let => "let",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|ending| ending.as_str() == s)
+    }
+
+    #[must_use]
+    pub const fn outcome(self) -> Outcome {
+        match self {
+            Self::Winner | Self::TheirMistake => Outcome::Won,
+            Self::TheirWinner | Self::Net | Self::Out => Outcome::Lost,
+            Self::Let => Outcome::Let,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Game {
     pub id: GameId,
@@ -191,6 +240,7 @@ pub struct Rally {
     pub server: Option<Side>,
     pub serve_court: Option<ServeCourt>,
     pub outcome: Option<Outcome>,
+    pub ending: Option<Ending>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -201,6 +251,7 @@ pub struct NewRally {
     pub server: Option<Side>,
     pub serve_court: Option<ServeCourt>,
     pub outcome: Option<Outcome>,
+    pub ending: Option<Ending>,
 }
 
 /// A suggested rally. The user confirms it by storing a [`Rally`] that covers it.

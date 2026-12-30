@@ -7,7 +7,7 @@ use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use maud::{Html as MaudHtml, html};
-use rallylog_core::{Game, GameId, NewRally, Rally, Store, StoreError};
+use rallylog_core::{Ending, Game, GameId, NewRally, Rally, Store, StoreError};
 use serde::{Deserialize, Serialize};
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
@@ -25,6 +25,8 @@ const SAME_MARK_S: f64 = 0.000_5;
 pub(crate) struct Mark {
     start_s: f64,
     end_s: f64,
+    #[serde(default)]
+    ending: Option<Ending>,
 }
 
 /// An edit made in the browser. `before` is what the page believes is stored,
@@ -116,6 +118,7 @@ pub(crate) async fn list_rallies(
             .map(|r| Mark {
                 start_s: r.start_s,
                 end_s: r.end_s,
+                ending: r.ending,
             })
             .collect(),
     ))
@@ -172,7 +175,11 @@ fn is_at(rally: &Rally, mark: &Mark) -> bool {
 }
 
 fn same(stored: &[Rally], marks: &[Mark]) -> bool {
-    stored.len() == marks.len() && stored.iter().zip(marks).all(|(r, m)| is_at(r, m))
+    stored.len() == marks.len()
+        && stored
+            .iter()
+            .zip(marks)
+            .all(|(r, m)| is_at(r, m) && r.ending == m.ending)
 }
 
 /// Numbers the marks. A rally whose times did not change keeps its labels.
@@ -188,9 +195,44 @@ fn merge(stored: &[Rally], marks: &[Mark]) -> Vec<NewRally> {
                 server: old.and_then(|r| r.server),
                 serve_court: old.and_then(|r| r.serve_court),
                 outcome: old.and_then(|r| r.outcome),
+                ending: mark.ending,
             }
         })
         .collect()
+}
+
+fn button(action: &str, label: &str, key: &str) -> MaudHtml {
+    html! { button type="button" data-action=(action) { (label) " " kbd { (key) } } }
+}
+
+fn ending_buttons() -> MaudHtml {
+    html! {
+        div .controls {
+            span { "You won it:" }
+            (button("end-winner", "My winner", "1"))
+            (button("end-their_mistake", "Their mistake", "2"))
+            span { "You lost it:" }
+            (button("end-their_winner", "Their winner", "3"))
+            (button("end-net", "I hit the net", "4"))
+            (button("end-out", "I hit it out", "5"))
+            span { "Or:" }
+            (button("end-let", "Replayed", "6"))
+            (button("end-none", "No answer", "0"))
+        }
+    }
+}
+
+fn hints() -> MaudHtml {
+    html! {
+        p .hint {
+            "1 to 6 say how the selected rally ended and go to the next one without an answer. "
+            "On a suggestion they also confirm it. T plays the end of the next rally without an answer."
+        }
+        p .hint {
+            "Left and Right move 5 seconds (Shift: 1 second, Ctrl: 1 minute). "
+            "Comma and full stop move one frame. Up and Down change the speed."
+        }
+    }
 }
 
 pub(crate) async fn page(
@@ -205,9 +247,6 @@ pub(crate) async fn page(
         ));
     }
 
-    let button = |action: &str, label: &str, key: &str| {
-        html! { button type="button" data-action=(action) { (label) " " kbd { (key) } } }
-    };
     let body = html! {
         style { (STYLE) }
         p {
@@ -249,6 +288,7 @@ pub(crate) async fn page(
                     (button("merge", "Join with next", "M"))
                     (button("remove", "Delete", "Del"))
                 }
+                (ending_buttons())
                 div #answering .controls hidden {
                     span { "Suggestion:" }
                     (button("confirm", "Correct", "Y"))
@@ -276,10 +316,7 @@ pub(crate) async fn page(
                     button type="button" data-action="save-court" { "Find rallies" }
                     button type="button" data-action="cancel-court" { "Cancel" }
                 }
-                p .hint {
-                    "Left and Right move 5 seconds (Shift: 1 second, Ctrl: 1 minute). "
-                    "Comma and full stop move one frame. Up and Down change the speed."
-                }
+                (hints())
             }
             div .marks {
                 h2 { span #count { "0" } " rallies" }
@@ -299,7 +336,11 @@ mod tests {
     use super::*;
 
     fn mark(start_s: f64, end_s: f64) -> Mark {
-        Mark { start_s, end_s }
+        Mark {
+            start_s,
+            end_s,
+            ending: None,
+        }
     }
 
     #[test]
