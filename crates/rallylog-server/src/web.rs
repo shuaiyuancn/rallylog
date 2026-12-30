@@ -5,16 +5,22 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::extract::multipart::Field;
-use axum::extract::{DefaultBodyLimit, Multipart, Path as AxumPath, State};
+use axum::extract::{DefaultBodyLimit, Form, Multipart, Path as AxumPath, State};
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post, put};
 use maud::{DOCTYPE, Html as MaudHtml, html};
-use rallylog_core::{Game, GameId, Job, JobKind, StoreError};
+use rallylog_core::{Game, GameId, Job, JobKind, JobStatus, StoreError};
+use serde::Deserialize;
 use tokio::io::AsyncWriteExt;
 use tracing::error;
 
-use crate::{AppState, review, suggest};
+use crate::{AppState, review, suggest, summary};
+
+const UPLOAD_STYLE: MaudHtml =
+    MaudHtml::from_already_escaped_const(include_str!("../assets/upload.css"));
+const UPLOAD_SCRIPT: MaudHtml =
+    MaudHtml::from_already_escaped_const(include_str!("../assets/upload.js"));
 
 static UPLOAD_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -26,6 +32,9 @@ pub fn build_router(state: AppState) -> Router {
             post(upload_game).layer(DefaultBodyLimit::disable()),
         )
         .route("/games/{id}", get(show_game))
+        .route("/games/{id}/title", post(rename_game))
+        .route("/games/{id}/summary", get(summary::session_page))
+        .route("/summary", get(summary::across_page))
         .route("/games/{id}/review", get(review::page))
         .route("/games/{id}/video", get(review::video))
         .route(
@@ -91,7 +100,8 @@ async fn healthz() -> impl IntoResponse {
 
 struct GameSummary {
     game: Game,
-    status: String,
+    last_job: Option<(JobKind, JobStatus)>,
+    rallies: usize,
 }
 
 async fn index(State(state): State<AppState>) -> Result<Html<String>, AppError> {
@@ -102,10 +112,12 @@ async fn index(State(state): State<AppState>) -> Result<Html<String>, AppError> 
         let mut out = Vec::with_capacity(games.len());
         for game in games {
             let jobs = guard.list_jobs(game.id)?;
-            let status = jobs
-                .last()
-                .map_or_else(|| "none".to_owned(), |j| j.status.as_str().to_owned());
-            out.push(GameSummary { game, status });
+            let rallies = guard.list_rallies(game.id)?.len();
+            out.push(GameSummary {
+                game,
+                last_job: jobs.last().map(|j| (j.kind, j.status)),
+                rallies,
+            });
         }
         Ok(out)
     })
@@ -344,6 +356,39 @@ async fn show_game(
     Ok(Html(render_game(&game, &jobs).into_string()))
 }
 
+#[derive(Deserialize)]
+struct Rename {
+    title: String,
+}
+
+async fn rename_game(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<i64>,
+    Form(form): Form<Rename>,
+) -> Result<Redirect, AppError> {
+    let title = form.title.trim().to_owned();
+    if title.is_empty() {
+        return Err(AppError::BadRequest(
+            "The title cannot be empty.".to_owned(),
+        ));
+    }
+    let store = Arc::clone(&state.store);
+    let renamed = tokio::task::spawn_blocking(move || {
+        let guard = store.lock().expect("store lock poisoned");
+        guard.set_game_title(GameId(id), &title)
+    })
+    .await?;
+    match renamed {
+        Err(StoreError::NotFound { .. }) => {
+            Err(AppError::NotFound(format!("Game {id} not found.")))
+        }
+        other => {
+            other?;
+            Ok(Redirect::to(&format!("/games/{id}")))
+        }
+    }
+}
+
 fn next_upload_id() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -394,56 +439,76 @@ pub(crate) fn layout(title: &str, body: &MaudHtml) -> MaudHtml {
     }
 }
 
+/// The video itself is ready while rallies are being searched for, so that
+/// search is named.
+fn status_text(last_job: Option<(JobKind, JobStatus)>) -> String {
+    match last_job {
+        None => "none".to_owned(),
+        Some((JobKind::Detect, JobStatus::Queued | JobStatus::Running)) => {
+            "finding rallies".to_owned()
+        }
+        Some((JobKind::Detect, JobStatus::Failed)) => "done, rally search failed".to_owned(),
+        Some((_, status)) => status.as_str().to_owned(),
+    }
+}
+
 fn render_index(games: &[GameSummary]) -> MaudHtml {
+    // The page asks for this list again until no job is left.
+    let busy = games.iter().any(|g| {
+        matches!(
+            g.last_job,
+            Some((_, JobStatus::Queued | JobStatus::Running))
+        )
+    });
     layout(
         "Games",
         &html! {
+            style { (UPLOAD_STYLE) }
             section {
-                h2 { "Upload game video" }
-                form method="post" action="/games" enctype="multipart/form-data" {
-                    label {
-                        "Title"
-                        br;
-                        input type="text" name="title" placeholder="e.g. Tuesday singles vs Alex" required;
-                    }
-                    label {
-                        "Video file"
-                        br;
-                        input type="file" name="video" accept="video/*" required;
-                    }
-                    div {
-                        button type="submit" { "Upload" }
-                    }
+                h2 { "Add session videos" }
+                div #drop {
+                    p { "Drop one or more videos here, one per game. They upload right away." }
+                    label { "Or choose them: " input #files type="file" accept="video/*" multiple; }
                 }
+                noscript { p { "Uploading needs JavaScript." } }
+                ul #uploads aria-live="polite" {}
             }
-            section {
+            section #games data-busy[busy] {
                 h2 { "Games" }
                 @if games.is_empty() {
                     p { "No games uploaded yet." }
                 } @else {
+                    p { a href="/summary" { "Summary across sessions" } }
                     table {
                         thead {
                             tr {
                                 th { "Title" }
                                 th { "Status" }
                                 th { "Duration" }
+                                th { "Marked rallies" }
                                 th { "Created" }
                             }
                         }
                         tbody {
                             @for entry in games {
+                                @let url = format!("/games/{}", entry.game.id.0);
                                 tr {
                                     td {
-                                        a href=(format!("/games/{}", entry.game.id.0)) {
-                                            (entry.game.title)
-                                        }
+                                        a href=(url) data-title=(entry.game.title) { (entry.game.title) }
                                     }
-                                    td { (entry.status) }
+                                    td { (status_text(entry.last_job)) }
                                     td {
                                         @if let Some(dur) = entry.game.duration_s {
                                             (format!("{dur:.1}s"))
                                         } @else {
                                             "-"
+                                        }
+                                    }
+                                    td {
+                                        @if entry.rallies > 0 {
+                                            a href=(format!("{url}/summary")) { (entry.rallies) " (summary)" }
+                                        } @else {
+                                            "0"
                                         }
                                     }
                                     td { (entry.game.created_at) }
@@ -453,6 +518,7 @@ fn render_index(games: &[GameSummary]) -> MaudHtml {
                     }
                 }
             }
+            script { (UPLOAD_SCRIPT) }
         },
     )
 }
@@ -464,7 +530,19 @@ fn render_game(game: &Game, jobs: &[Job]) -> MaudHtml {
             p { a href="/" { "Back to games" } }
             h2 { (game.title) }
             @if game.proxy_path.is_some() {
-                p { a href=(format!("/games/{}/review", game.id.0)) { "Mark rallies" } }
+                p {
+                    a href=(format!("/games/{}/review", game.id.0)) { "Mark rallies" }
+                    " · "
+                    a href=(format!("/games/{}/summary", game.id.0)) { "Summary" }
+                }
+            }
+            form method="post" action=(format!("/games/{}/title", game.id.0)) {
+                label {
+                    "Title"
+                    br;
+                    input type="text" name="title" value=(game.title) required;
+                }
+                div { button type="submit" { "Rename" } }
             }
             dl {
                 dt { "ID" }

@@ -67,6 +67,7 @@ These are candidates to confirm in milestone 0: `axum` and `tokio` for the serve
   2. half-court calibration, player tracking and suggestions with rough probabilities, measured on that set
   3. learned probabilities and bulk confirmation
   4. export of single rallies and of the rallies-only video
+- Alongside M1: several videos uploaded in one go, and summary pages for one session and across sessions. They use the start and end of the marked rallies only (lengths and rests), and grow as later milestones add results.
 - M2: Gemini labelling, win/loss from next serve, report
 - M3: heatmap, distance covered and time to return to base from the player tracks
 - M4: review queue, Jev confidence routing, comparison across sessions

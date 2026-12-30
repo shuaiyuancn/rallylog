@@ -141,6 +141,20 @@ impl Store {
         Ok(())
     }
 
+    pub fn set_game_title(&self, id: GameId, title: &str) -> Result<(), StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE games SET title = ?2 WHERE id = ?1",
+            params![id.0, title],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound {
+                entity: "game",
+                id: id.0,
+            });
+        }
+        Ok(())
+    }
+
     pub fn delete_game(&self, id: GameId) -> Result<(), StoreError> {
         let changed = self
             .conn

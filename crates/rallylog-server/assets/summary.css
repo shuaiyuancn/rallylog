@@ -1,0 +1,14 @@
+.tiles { display: flex; flex-wrap: wrap; gap: 0.75rem 2rem; margin: 1rem 0; padding: 0; }
+.tiles div { min-width: 7rem; }
+.tiles dt { color: #555; font-size: 0.9rem; }
+.tiles dd { margin: 0; font-size: 1.5rem; }
+.note { color: #555; }
+.chart { display: block; width: 100%; height: auto; }
+.chart line { stroke: #ddd; }
+.chart text { font: 12px system-ui, sans-serif; fill: #555; }
+.chart rect.bar { fill: #1f4e96; }
+.chart rect.hit { fill: transparent; }
+.chart .item:hover rect.bar, .chart .item:focus rect.bar { fill: #5b8fd6; }
+.pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 1rem; }
+td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; }
+.wide { overflow-x: auto; }
