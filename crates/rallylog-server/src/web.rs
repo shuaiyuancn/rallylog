@@ -8,13 +8,13 @@ use axum::extract::multipart::Field;
 use axum::extract::{DefaultBodyLimit, Multipart, Path as AxumPath, State};
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Redirect, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use maud::{DOCTYPE, Html as MaudHtml, html};
 use rallylog_core::{Game, GameId, Job, JobKind, StoreError};
 use tokio::io::AsyncWriteExt;
 use tracing::error;
 
-use crate::{AppState, review};
+use crate::{AppState, review, suggest};
 
 static UPLOAD_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -32,6 +32,9 @@ pub fn build_router(state: AppState) -> Router {
             "/games/{id}/rallies",
             get(review::list_rallies).put(review::save_rallies),
         )
+        .route("/games/{id}/court", put(suggest::save_court))
+        .route("/games/{id}/suggestions", get(suggest::list))
+        .route("/games/{id}/suggestions/{suggestion}", put(suggest::answer))
         .route("/healthz", get(healthz))
         .with_state(state)
 }

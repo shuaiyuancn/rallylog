@@ -526,6 +526,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rallylog-detect"
+version = "0.1.0"
+dependencies = [
+ "rallylog-media",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "rallylog-media"
 version = "0.1.0"
 dependencies = [
@@ -551,6 +562,7 @@ dependencies = [
  "http-body-util",
  "maud",
  "rallylog-core",
+ "rallylog-detect",
  "rallylog-media",
  "serde",
  "serde_json",

@@ -2,13 +2,16 @@
 (() => {
   const $ = (id) => document.getElementById(id);
   const video = $("video");
-  const url = `${$("review").dataset.game}/rallies`;
+  const game = $("review").dataset.game;
+  const url = `${game}/rallies`;
 
   const SPEEDS = [0.25, 0.5, 1, 2, 4, 8, 16];
   const FRAME = 1 / 30;
   const MIN_LENGTH = 0.1;
   const NEAR_WINDOW = 60;
   const RETRY_MS = 3000;
+  const SEARCH_POLL_MS = 2000;
+  const AROUND = 1; // Seconds shown before and after a suggestion.
 
   // The marks: `rallies` is sorted and never overlaps, `open` is a start
   // that has no end yet.
@@ -16,6 +19,13 @@
   let open = null;
   let selected = null;
   const undo = [];
+
+  // Suggested rallies. One counts as confirmed once a rally covers it, so only
+  // rejections are stored with it.
+  let suggestions = [];
+  let picked = null; // The suggestion being checked, instead of `selected`.
+  let answersToSend = 0;
+  let court = null;
 
   let stored = null; // What the server has. Null until loaded.
   let saving = false;
@@ -60,6 +70,7 @@
     undo.push({ rallies, open });
     rallies = next;
     open = nextOpen;
+    picked = null;
     selected = result ? next.indexOf(result) : null;
     say("");
     drawMarks();
@@ -70,6 +81,150 @@
     if (selected === null) return say("Select a rally in the list first");
     edit((list) => change(list, list[selected]));
   }
+
+  // ---- Suggestions
+
+  const overlap = (a, b) => Math.min(a.end_s, b.end_s) - Math.max(a.start_s, b.start_s);
+  const covers = (rally, s) =>
+    overlap(rally, s) > Math.min(rally.end_s - rally.start_s, s.end_s - s.start_s) / 2;
+  const unanswered = () =>
+    suggestions.filter((s) => !s.rejected && !rallies.some((r) => covers(r, s)));
+
+  // Turns the picked suggestion into a rally, with the given times if any.
+  function confirmPicked(times = {}) {
+    const { start_s, end_s } = picked;
+    edit((list) => {
+      const rally = { start_s, end_s, ...times };
+      // Give way to the marks around it, which the user has set.
+      const middle = (start_s + end_s) / 2;
+      for (const other of list) {
+        if (overlap(other, rally) <= 0) continue;
+        if (other.end_s < middle) rally.start_s = other.end_s;
+        else if (other.start_s > middle) rally.end_s = other.start_s;
+      }
+      list.push(rally);
+      return rally;
+    });
+  }
+
+  function pick(suggestion) {
+    picked = suggestion;
+    selected = null;
+    say("");
+    drawMarks();
+    playPicked();
+  }
+
+  function playPicked() {
+    video.currentTime = Math.max(picked.start_s - AROUND, 0);
+    stopAt = Math.min(picked.end_s + AROUND, video.duration || Infinity);
+    video.play();
+  }
+
+  function pickAfter(time) {
+    const left = unanswered();
+    if (!left.length) return say("No suggestions left to check");
+    pick(left.find((s) => s.start_s > time) ?? left[0]);
+  }
+
+  async function sendRejected(suggestion) {
+    answersToSend += 1;
+    for (;;) {
+      let status = 0;
+      try {
+        const response = await fetch(`${game}/suggestions/${suggestion.id}`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ rejected: suggestion.rejected }),
+        });
+        status = response.status;
+      } catch {
+        // No connection: tried again below.
+      }
+      // 404: a new search has replaced this suggestion.
+      if (status === 204 || status === 404) break;
+      showSaved("Not saved. Trying again", true);
+      await new Promise((resolve) => setTimeout(resolve, RETRY_MS));
+    }
+    answersToSend -= 1;
+    if (!answersToSend && !saving && !conflict) showSaved("Saved");
+  }
+
+  function setRejected(suggestion, rejected) {
+    suggestion.rejected = rejected;
+    // One request at a time, so that the last answer is the one that stays.
+    suggestion.sent = (suggestion.sent ?? Promise.resolve()).then(() => sendRejected(suggestion));
+  }
+
+  async function loadSuggestions() {
+    let found;
+    try {
+      const response = await fetch(`${game}/suggestions`);
+      if (!response.ok) throw new Error(response.statusText);
+      found = await response.json();
+    } catch {
+      $("searching").textContent = "Could not load the suggestions. Trying again";
+      setTimeout(loadSuggestions, RETRY_MS);
+      return;
+    }
+    court = found.court ?? found.last_court;
+    $("mark-court").disabled = false;
+    $("mark-court").textContent = found.search ? "Suggest again" : "Suggest rallies";
+    const searching = found.search === "queued" || found.search === "running";
+    if (searching) {
+      $("searching").textContent = "Looking for rallies. You can go on marking.";
+      setTimeout(loadSuggestions, SEARCH_POLL_MS);
+      return;
+    }
+    $("searching").textContent = found.search === "failed" ? `No suggestions: ${found.error}` : "";
+    suggestions = found.candidates;
+    picked = null;
+    drawMarks();
+  }
+
+  // ---- Marking the court
+
+  const CORNERS = ["near_left", "near_right", "net_right", "net_left"];
+  let corners = null; // While the user is dragging them.
+
+  function drawCourt() {
+    $("marking").hidden = $("court").hidden = corners === null;
+    if (corners === null) return;
+    // The picture keeps its shape, so it may not fill the video element.
+    const scale = Math.min(
+      video.clientWidth / video.videoWidth,
+      video.clientHeight / video.videoHeight,
+    );
+    const [width, height] = [video.videoWidth * scale, video.videoHeight * scale];
+    Object.assign($("court").style, {
+      left: `${(video.clientWidth - width) / 2}px`,
+      top: `${(video.clientHeight - height) / 2}px`,
+      width: `${width}px`,
+      height: `${height}px`,
+    });
+    for (const dot of $("court").querySelectorAll("button")) {
+      const [x, y] = corners[dot.dataset.corner];
+      dot.style.left = `${x * 100}%`;
+      dot.style.top = `${y * 100}%`;
+    }
+    const points = CORNERS.map((name) => corners[name].join(",")).join(" ");
+    $("court").querySelector("polygon").setAttribute("points", points);
+  }
+
+  for (const dot of $("court").querySelectorAll("button")) {
+    dot.addEventListener("pointerdown", (event) => dot.setPointerCapture(event.pointerId));
+    dot.addEventListener("pointermove", (event) => {
+      if (!dot.hasPointerCapture(event.pointerId)) return;
+      const box = $("court").getBoundingClientRect();
+      const share = (value) => Math.min(Math.max(value, 0), 1);
+      corners[dot.dataset.corner] = [
+        share((event.clientX - box.left) / box.width),
+        share((event.clientY - box.top) / box.height),
+      ];
+      drawCourt();
+    });
+  }
+  addEventListener("resize", drawCourt);
 
   const actions = {
     play() {
@@ -105,6 +260,7 @@
     },
     "set-start"() {
       const t = now();
+      if (picked) return confirmPicked({ start_s: t });
       needSelection((_, rally) => {
         rally.start_s = t;
         return rally;
@@ -112,6 +268,7 @@
     },
     "set-end"() {
       const t = now();
+      if (picked) return confirmPicked({ end_s: t });
       needSelection((_, rally) => {
         rally.end_s = t;
         return rally;
@@ -127,6 +284,7 @@
       });
     },
     remove() {
+      if (picked) return actions.reject();
       needSelection((list) => {
         list.splice(selected, 1);
         return null;
@@ -134,13 +292,72 @@
     },
     undo() {
       if (conflict || !undo.length) return;
-      ({ rallies, open } = undo.pop());
-      selected = null;
+      const last = undo.pop();
+      if (last.rejected) {
+        setRejected(last.rejected, false);
+        return pick(last.rejected);
+      }
+      ({ rallies, open } = last);
+      selected = picked = null;
       say("");
       drawMarks();
       save();
     },
+    confirm() {
+      if (!picked) return say("Pick a suggestion first");
+      const { start_s } = picked;
+      confirmPicked();
+      // Still picked if the marks around it left no room.
+      if (!picked && unanswered().length) pickAfter(start_s);
+    },
+    reject() {
+      if (!picked) return say("Pick a suggestion first");
+      const suggestion = picked;
+      undo.push({ rejected: suggestion });
+      setRejected(suggestion, true);
+      picked = null;
+      drawMarks();
+      if (unanswered().length) pickAfter(suggestion.start_s);
+    },
+    next() {
+      pickAfter(picked?.start_s ?? now());
+    },
+    "mark-court"() {
+      if (!video.videoWidth) return say("Wait until the video has loaded");
+      video.pause();
+      corners = {
+        near_left: [0.1, 0.95],
+        near_right: [0.9, 0.95],
+        net_right: [0.65, 0.7],
+        net_left: [0.35, 0.7],
+        ...court,
+      };
+      drawCourt();
+    },
+    "cancel-court"() {
+      corners = null;
+      drawCourt();
+    },
+    async "save-court"() {
+      let status = 0;
+      try {
+        const response = await fetch(`${game}/court`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(corners),
+        });
+        status = response.status;
+      } catch {
+        // No connection: reported below.
+      }
+      if (status === 400) return say("The dots do not outline the near half of a court");
+      if (status !== 202) return say("Could not start the search. Try again");
+      say("");
+      actions["cancel-court"]();
+      loadSuggestions();
+    },
     replay() {
+      if (picked) return playPicked();
       if (selected === null) return say("Select a rally in the list first");
       video.currentTime = rallies[selected].start_s;
       setSpeed(1);
@@ -184,7 +401,7 @@
       }
     }
     saving = false;
-    if (!conflict) showSaved("Saved");
+    if (!conflict && !answersToSend) showSaved("Saved");
   }
 
   async function load() {
@@ -195,6 +412,7 @@
       rallies = stored;
       showSaved("Saved");
       drawMarks();
+      loadSuggestions();
     } catch {
       showSaved("Could not load the marks. Reload the page.", true);
     }
@@ -210,10 +428,17 @@
     return div;
   }
 
+  let left = []; // The unanswered suggestions, as last drawn.
+
   function drawStrip(strip, start, length) {
     const t = video.currentTime;
-    const blocks = rallies.map((r, i) =>
-      block(i === selected ? "rally selected" : "rally", r.start_s, r.end_s, start, length),
+    const blocks = left.map((s) =>
+      block(s === picked ? "suggestion selected" : "suggestion", s.start_s, s.end_s, start, length),
+    );
+    blocks.push(
+      ...rallies.map((r, i) =>
+        block(i === selected ? "rally selected" : "rally", r.start_s, r.end_s, start, length),
+      ),
     );
     if (open !== null) {
       blocks.push(block("open", Math.min(open, t), Math.max(open, t), start, length));
@@ -233,34 +458,49 @@
 
   function select(i) {
     selected = i;
+    picked = null;
     video.currentTime = rallies[i].start_s;
     stopAt = null;
     drawMarks();
   }
 
+  function row(cells, className, isSelected, onClick) {
+    const item = document.createElement("li");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = className;
+    for (const text of cells) {
+      const span = document.createElement("span");
+      span.textContent = text;
+      button.append(span);
+    }
+    button.classList.toggle("selected", isSelected);
+    button.addEventListener("click", onClick);
+    item.append(button);
+    return item;
+  }
+
+  const times = (r) => `${format(r.start_s)} – ${format(r.end_s)}`;
+
   function drawMarks() {
+    left = unanswered();
     $("count").textContent = rallies.length;
-    $("list").replaceChildren(
-      ...rallies.map((r, i) => {
-        const item = document.createElement("li");
-        const button = document.createElement("button");
-        button.type = "button";
-        const cells = [
-          i + 1,
-          `${format(r.start_s)} – ${format(r.end_s)}`,
-          `${(r.end_s - r.start_s).toFixed(1)}s`,
-        ];
-        for (const text of cells) {
-          const span = document.createElement("span");
-          span.textContent = text;
-          button.append(span);
-        }
-        button.classList.toggle("selected", i === selected);
-        button.addEventListener("click", () => select(i));
-        item.append(button);
-        return item;
-      }),
-    );
+    $("answering").hidden = !left.length;
+    $("left").textContent = left.length
+      ? `${left.length} suggested, not checked yet. The percentage is a rough chance that the suggestion is right to within a second.`
+      : "";
+    const rows = rallies.map((r, i) => [
+      r.start_s,
+      row([i + 1, times(r), `${(r.end_s - r.start_s).toFixed(1)}s`], "", i === selected, () =>
+        select(i),
+      ),
+    ]);
+    for (const s of left) {
+      const chance = `${Math.round(s.probability * 100)}%`;
+      rows.push([s.start_s, row(["?", times(s), chance], "suggestion", s === picked, () => pick(s))]);
+    }
+    rows.sort((a, b) => a[0] - b[0]);
+    $("list").replaceChildren(...rows.map(([, item]) => item));
     $("list").querySelector(".selected")?.scrollIntoView({ block: "nearest" });
     drawPosition();
   }
@@ -324,6 +564,9 @@
     "[": actions["set-start"],
     "]": actions["set-end"],
     delete: actions.remove,
+    y: actions.confirm,
+    n: actions.reject,
+    j: actions.next,
     enter: actions.replay,
     arrowup: () => changeSpeed(1),
     arrowdown: () => changeSpeed(-1),
@@ -372,7 +615,7 @@
   video.addEventListener("click", actions.play);
   video.addEventListener("error", () => say("The video could not be played"));
   addEventListener("beforeunload", (event) => {
-    if (open !== null || (stored && !conflict && !same(stored, rallies))) {
+    if (open !== null || answersToSend || (stored && !conflict && !same(stored, rallies))) {
       event.preventDefault();
     }
   });

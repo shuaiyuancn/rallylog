@@ -21,3 +21,13 @@ kbd { font-size: 0.8em; color: #555; }
 #list { max-height: 75vh; overflow-y: auto; margin: 0; padding: 0; list-style: none; }
 #list button { display: flex; justify-content: space-between; width: 100%; padding: 0.35rem 0.6rem; border: 0; border-bottom: 1px solid #ddd; background: none; font: inherit; font-variant-numeric: tabular-nums; text-align: left; cursor: pointer; }
 #list button.selected { background: #1f4e96; color: #fff; }
+[hidden] { display: none !important; }
+.screen { position: relative; background: #000; }
+#court { position: absolute; }
+#court svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+#court polygon { fill: rgb(240 176 74 / 25%); stroke: #f0b04a; stroke-width: 2px; vector-effect: non-scaling-stroke; }
+#court button { position: absolute; width: 1.4rem; height: 1.4rem; margin: -0.7rem; padding: 0; border: 2px solid #fff; border-radius: 50%; background: rgb(208 2 27 / 60%); cursor: grab; touch-action: none; }
+.strip .suggestion { background: #cfdcee; border: 1px dashed #5b8fd6; box-sizing: border-box; min-width: 2px; }
+.strip .suggestion.selected { background: #f3d59c; border-color: #a86a00; }
+#list button.suggestion { color: #555; font-style: italic; }
+#list button.suggestion.selected { background: #f3d59c; color: #000; }

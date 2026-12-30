@@ -8,6 +8,7 @@ edition = "2024"
 
 [workspace.dependencies]
 rallylog-core = { path = "crates/rallylog-core" }
+rallylog-detect = { path = "crates/rallylog-detect" }
 rallylog-media = { path = "crates/rallylog-media" }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive"] }
