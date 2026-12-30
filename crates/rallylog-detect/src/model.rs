@@ -22,7 +22,7 @@ pub(crate) struct Model {
     play: Trees,
     start: Trees,
     end: Trees,
-    pub(crate) exact: Exact,
+    pub(crate) accept: Accept,
 }
 
 /// Gradient-boosted decision trees that answer yes or no.
@@ -38,9 +38,9 @@ struct Trees {
 struct Node(usize, f64, usize, usize, f64);
 
 /// Turns what is known about a whole suggestion into the chance that it is
-/// exactly one rally.
+/// accepted as one rally, without a change.
 #[derive(Deserialize)]
-pub(crate) struct Exact {
+pub(crate) struct Accept {
     base: f64,
     weights: [f64; 4],
 }
@@ -88,7 +88,7 @@ fn leaf(tree: &[Node], row: &[f64; FEATURES]) -> f64 {
     }
 }
 
-impl Exact {
+impl Accept {
     pub(crate) fn chance(&self, evidence: [f64; 4]) -> f64 {
         let sum: f64 = self.weights.iter().zip(evidence).map(|(w, e)| w * e).sum();
         sigmoid(self.base + sum)

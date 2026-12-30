@@ -15,7 +15,7 @@ const TENTH_S: f64 = 0.1;
 pub struct Suggestion {
     pub start_s: f64,
     pub end_s: f64,
-    /// Chance that this is exactly one rally, with both ends within a second.
+    /// Chance that the user accepts this as one rally without changing it.
     pub probability: f64,
 }
 
@@ -26,7 +26,7 @@ pub(crate) fn suggest(rows: &[[f64; FEATURES]]) -> Vec<Suggestion> {
         .map(|(first, last)| Suggestion {
             start_s: seconds(first),
             end_s: seconds(last),
-            probability: model().exact.chance(evidence(&moments[first..=last])),
+            probability: model().accept.chance(evidence(&moments[first..=last])),
         })
         .collect()
 }
