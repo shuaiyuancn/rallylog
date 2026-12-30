@@ -393,6 +393,102 @@ pub fn gray_frames(
     }
 }
 
+/// The first frame of a rally, and the first frame after it.
+fn frame_ranges(ranges: &[(f64, f64)], fps: f64) -> Vec<(u64, u64)> {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "times in a video are small and not negative"
+    )]
+    let frame = |seconds: f64| (seconds * fps).round() as u64;
+    ranges
+        .iter()
+        .map(|&(start, end)| (frame(start), frame(end).max(frame(start) + 1)))
+        .collect()
+}
+
+/// Build the `ffmpeg` argument list for joining parts of `input` in `output`.
+/// Every part starts with a keyframe, so that it can be split off again.
+#[must_use]
+pub fn join_args(input: &Path, ranges: &[(f64, f64)], fps: f64, output: &Path) -> Vec<OsString> {
+    let frames = frame_ranges(ranges, fps);
+    let keep: Vec<String> = frames
+        .iter()
+        .map(|(first, after)| format!("between(n,{first},{})", after - 1))
+        .collect();
+    let starts: Vec<String> = joined_starts(&frames)
+        .iter()
+        .map(|n| format!("eq(n,{n})"))
+        .collect();
+    let filter = format!("fps={fps},select='{}',setpts=N/({fps}*TB)", keep.join("+"));
+    let mut args: Vec<OsString> = ["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"]
+        .map(OsString::from)
+        .into();
+    args.push(input.as_os_str().to_os_string());
+    args.extend(["-an", "-vf", &filter, "-r", &fps.to_string()].map(OsString::from));
+    args.extend(["-c:v", "libx264", "-preset", "veryfast", "-crf", "20"].map(OsString::from));
+    let keyframes = format!("expr:{}", starts.join("+"));
+    args.extend(["-pix_fmt", "yuv420p", "-force_key_frames", &keyframes].map(OsString::from));
+    args.extend(["-movflags", "+faststart"].map(OsString::from));
+    args.push(output.as_os_str().to_os_string());
+    args
+}
+
+/// The frame at which every part starts once they are joined.
+fn joined_starts(frames: &[(u64, u64)]) -> Vec<u64> {
+    let mut next = 0;
+    frames
+        .iter()
+        .map(|(first, after)| {
+            let start = next;
+            next += after - first;
+            start
+        })
+        .collect()
+}
+
+/// Build the `ffmpeg` argument list for splitting a joined video into its parts
+/// again, without encoding. `pattern` is a file name with `%03d` in it.
+#[must_use]
+pub fn split_args(joined: &Path, ranges: &[(f64, f64)], fps: f64, pattern: &Path) -> Vec<OsString> {
+    let cuts: Vec<String> = joined_starts(&frame_ranges(ranges, fps))
+        .iter()
+        .skip(1)
+        .map(u64::to_string)
+        .collect();
+    let mut args: Vec<OsString> = ["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"]
+        .map(OsString::from)
+        .into();
+    args.push(joined.as_os_str().to_os_string());
+    args.extend(["-c", "copy", "-f", "segment", "-reset_timestamps", "1"].map(OsString::from));
+    args.extend(["-segment_format_options", "movflags=+faststart"].map(OsString::from));
+    args.extend(["-segment_start_number", "1"].map(OsString::from));
+    if cuts.is_empty() {
+        // Without a list, the muxer would cut every two seconds.
+        args.extend(["-segment_time", "1000000"].map(OsString::from));
+    } else {
+        args.extend([OsString::from("-segment_frames"), cuts.join(",").into()]);
+    }
+    args.push(pattern.as_os_str().to_os_string());
+    args
+}
+
+/// Cut parts of `input`, given as start and end in seconds, out of it: all of
+/// them joined in `output`, and each on its own as `001.mp4`, `002.mp4` and so
+/// on in the directory `parts`. The parts have to be in order and apart.
+pub fn cut(
+    input: &Path,
+    ranges: &[(f64, f64)],
+    output: &Path,
+    parts: &Path,
+) -> Result<(), MediaError> {
+    let fps = probe(input)?.fps;
+    run_tool(FFMPEG, &join_args(input, ranges, fps, output))?;
+    let pattern = parts.join("%03d.mp4");
+    run_tool(FFMPEG, &split_args(output, ranges, fps, &pattern))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -614,5 +710,31 @@ mod tests {
                 tool: "rallylog-nonexistent-tool-xyz"
             }
         ));
+    }
+
+    #[test]
+    fn parts_are_joined_and_split_at_the_same_frames() {
+        let ranges = [(1.0, 2.0), (3.0, 3.5), (4.0, 4.0)];
+        let join = to_strings(&join_args(
+            Path::new("in.mp4"),
+            &ranges,
+            30.0,
+            Path::new("out.mp4"),
+        ))
+        .join(" ");
+        assert!(join.contains("between(n,30,59)+between(n,90,104)+between(n,120,120)"));
+        assert!(join.contains("expr:eq(n,0)+eq(n,30)+eq(n,45)"));
+
+        let split = |ranges| {
+            to_strings(&split_args(
+                Path::new("out.mp4"),
+                ranges,
+                30.0,
+                Path::new("%03d.mp4"),
+            ))
+            .join(" ")
+        };
+        assert!(split(&ranges).contains("-segment_frames 30,45 "));
+        assert!(!split(&ranges[..1]).contains("-segment_frames"));
     }
 }

@@ -210,7 +210,11 @@ pub(crate) async fn page(
     };
     let body = html! {
         style { (STYLE) }
-        p { a href=(game_url) { "Back to " (game.title) } }
+        p {
+            a href=(game_url) { "Back to " (game.title) }
+            " · "
+            a href=(format!("{game_url}#export")) { "Download the rallies" }
+        }
         div #review data-game=(game_url) {
             div .player {
                 div .screen {

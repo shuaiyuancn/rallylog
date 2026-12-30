@@ -115,6 +115,7 @@ pub struct Game {
 pub enum JobKind {
     Ingest,
     Detect,
+    Export,
 }
 
 impl JobKind {
@@ -123,6 +124,7 @@ impl JobKind {
         match self {
             Self::Ingest => "ingest",
             Self::Detect => "detect",
+            Self::Export => "export",
         }
     }
 
@@ -131,6 +133,7 @@ impl JobKind {
         match s {
             "ingest" => Some(Self::Ingest),
             "detect" => Some(Self::Detect),
+            "export" => Some(Self::Export),
             _ => None,
         }
     }

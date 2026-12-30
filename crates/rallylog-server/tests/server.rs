@@ -665,3 +665,89 @@ async fn rallies_are_found_without_asking() {
     assert!(page("/summary").await.contains("2.00 m/s"));
     assert!(page("/games/2/summary").await.contains("no rallies yet"));
 }
+
+async fn text_at(app: &axum::Router, uri: &str) -> (StatusCode, String) {
+    let resp = app
+        .clone()
+        .oneshot(get_request(uri))
+        .await
+        .expect("request");
+    (resp.status(), response_text(resp).await)
+}
+
+async fn ask_for_export(app: &axum::Router) -> StatusCode {
+    let request = Request::post("/games/1/export").body(Body::empty());
+    app.clone()
+        .oneshot(request.expect("request"))
+        .await
+        .expect("export request")
+        .status()
+}
+
+#[tokio::test]
+async fn confirmed_rallies_are_exported() {
+    let (dir, state) = test_state(Arc::new(FakeIngest::succeeding(6.0)));
+    let app = build_router(state.clone());
+    app.clone()
+        .oneshot(multipart_upload_request("Marked", "game.mp4", b"video"))
+        .await
+        .expect("upload request");
+    run_worker_once(&state).await.expect("run worker once");
+    assert_eq!(ask_for_export(&app).await, StatusCode::BAD_REQUEST);
+
+    let marks = r#"[{"start_s":1.0,"end_s":2.0},{"start_s":3.0,"end_s":5.0}]"#;
+    assert_eq!(save(&app, "[]", marks).await, StatusCode::NO_CONTENT);
+
+    // The stand-in for the video cannot be cut, which the page has to say.
+    assert_eq!(ask_for_export(&app).await, StatusCode::SEE_OTHER);
+    assert!(
+        text_at(&app, "/games/1")
+            .await
+            .1
+            .contains("Making the files")
+    );
+    run_worker_once(&state).await.expect("run worker once");
+    let page = text_at(&app, "/games/1").await.1;
+    assert!(page.contains("The files could not be made"));
+    let missing = text_at(&app, "/games/1/export/clips.zip").await;
+    assert_eq!(missing.0, StatusCode::NOT_FOUND);
+
+    let video = dir.path().join("games/1/proxy.mp4");
+    let made = std::process::Command::new("ffmpeg")
+        .args(["-nostdin", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+        .arg("testsrc=duration=6:size=160x90:rate=30")
+        .args(["-pix_fmt", "yuv420p"])
+        .arg(video)
+        .status();
+    if !made.is_ok_and(|status| status.success()) {
+        eprintln!("skipping the rest: ffmpeg not found in PATH");
+        return;
+    }
+    assert_eq!(ask_for_export(&app).await, StatusCode::SEE_OTHER);
+    run_worker_once(&state).await.expect("run worker once");
+    let page = text_at(&app, "/games/1").await.1;
+    assert!(page.contains("/games/1/export/rallies.mp4"), "{page}");
+    assert!(!page.contains("Make files of"));
+
+    let resp = app
+        .clone()
+        .oneshot(get_request("/games/1/export/clips.zip"))
+        .await
+        .expect("download");
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()[header::CONTENT_DISPOSITION],
+        "attachment; filename*=UTF-8''Marked%20clips.zip"
+    );
+    let zip = resp.into_body().collect().await.expect("body").to_bytes();
+    let holds = |name: &str| zip.windows(name.len()).any(|part| part == name.as_bytes());
+    assert!(holds("Rally 001 at 0m01s.mp4") && holds("Rally 002 at 0m03s.mp4"));
+
+    // Other marks make the files outdated, but they can still be downloaded.
+    let fewer = r#"[{"start_s":1.0,"end_s":2.0}]"#;
+    assert_eq!(save(&app, marks, fewer).await, StatusCode::NO_CONTENT);
+    let page = text_at(&app, "/games/1").await.1;
+    assert!(page.contains("have changed") && page.contains("Make files of"));
+    let private = text_at(&app, "/games/1/export/times.json").await;
+    assert_eq!(private.0, StatusCode::NOT_FOUND);
+}

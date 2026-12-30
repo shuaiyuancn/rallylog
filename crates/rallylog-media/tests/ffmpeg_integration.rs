@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::process::Command;
 
-use rallylog_media::{ProxyOptions, make_proxy, probe};
+use rallylog_media::{ProxyOptions, cut, make_proxy, probe};
 use tempfile::tempdir;
 
 fn tool_available(tool: &str) -> bool {
@@ -80,4 +80,39 @@ fn probe_and_proxy_video_only_input() {
 #[test]
 fn probe_and_proxy_drop_audio_when_present() {
     check_probe_and_proxy(true);
+}
+
+#[test]
+fn cuts_parts_out_of_a_video() {
+    if !tool_available("ffmpeg") || !tool_available("ffprobe") {
+        eprintln!("skipping ffmpeg integration test: ffmpeg/ffprobe not found in PATH");
+        return;
+    }
+    let dir = tempdir().expect("create tempdir");
+    let input = dir.path().join("input.mp4");
+    let status = Command::new("ffmpeg")
+        .args(["-nostdin", "-loglevel", "error", "-f", "lavfi", "-i"])
+        .arg("testsrc=duration=10:size=320x180:rate=30000/1001")
+        .args(["-pix_fmt", "yuv420p"])
+        .arg(&input)
+        .status()
+        .expect("spawn ffmpeg to generate fixture");
+    assert!(status.success(), "fixture generation failed");
+
+    let joined = dir.path().join("joined.mp4");
+    let ranges = [(0.5, 2.0), (2.0, 2.4), (5.013, 9.999)];
+    cut(&input, &ranges, &joined, dir.path()).expect("cut");
+    let length = |path: &Path| probe(path).expect("probe").duration_s;
+    assert!((length(&joined) - 6.886).abs() < 0.1);
+    for (part, (start, end)) in ["001.mp4", "002.mp4", "003.mp4"].iter().zip(ranges) {
+        let got = length(&dir.path().join(part));
+        assert!((got - (end - start)).abs() < 0.07, "{part}: {got}");
+    }
+    assert!(!dir.path().join("004.mp4").exists());
+
+    // A single part is not split.
+    let one = dir.path().join("one");
+    std::fs::create_dir(&one).expect("create directory");
+    cut(&input, &ranges[2..], &joined, &one).expect("cut one");
+    assert_eq!(std::fs::read_dir(&one).expect("list").count(), 1);
 }

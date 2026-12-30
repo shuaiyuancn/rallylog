@@ -66,7 +66,7 @@ These are candidates to confirm in milestone 0: `axum` and `tokio` for the serve
   1. a review page for marking rallies by hand, whose marks on two full games become the test set
   2. half-court calibration, player tracking and suggestions with probabilities, measured on that set
   3. learned probabilities and bulk confirmation
-  4. export of single rallies and of the rallies-only video
+  4. export of single rallies and of the rallies-only video, made on request from the confirmed rallies in the uploaded 720p copy
 - Alongside M1: several videos uploaded in one go, rallies searched for without asking (unless switched off for an upload), and summary pages for one session and across sessions. The summaries use the start and end of rallies only (lengths and rests). They include suggestions that are not checked yet and are called provisional until the user has checked them all.
 - M2: tags for how points ended, optional Gemini labelling, win/loss from next serve, report
 - M3: heatmap, distance covered and time to return to base from the player tracks
