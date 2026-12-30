@@ -6,7 +6,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use http_body_util::BodyExt;
 use rallylog_core::{GameId, JobKind, JobStatus, Store};
-use rallylog_detect::{Court, Suggestion};
+use rallylog_detect::{Court, Found, Suggestion};
 use rallylog_server::{
     AppState, Detect, Ingest, IngestOutput, build_router, run_worker, run_worker_once,
 };
@@ -473,16 +473,21 @@ async fn summaries_follow_the_marks() {
 struct FakeDetect;
 
 impl Detect for FakeDetect {
-    fn detect(&self, proxy: &Path, court: &Court) -> Result<Vec<Suggestion>, String> {
+    fn detect(&self, proxy: &Path, court: &Court) -> Result<Found, String> {
         assert!(proxy.exists(), "the proxy should exist on disk");
         if court.near_left[0] == 0.0 {
             return Err("nobody there".to_owned());
         }
-        Ok(vec![Suggestion {
-            start_s: 3.0,
-            end_s: 8.5,
-            probability: 0.75,
-        }])
+        // Two metres a second to the right, all the time.
+        let track = (0..100_u8).map(|i| Some([f64::from(i) / 5.0, 3.0]));
+        Ok(Found {
+            suggestions: vec![Suggestion {
+                start_s: 3.0,
+                end_s: 8.5,
+                probability: 0.75,
+            }],
+            track: track.collect(),
+        })
     }
 
     /// The camera stood in the same place if the videos start with the same byte.
@@ -654,4 +659,9 @@ async fn rallies_are_found_without_asking() {
     assert_eq!(save(&app, "[]", confirmed).await, StatusCode::NO_CONTENT);
     assert!(!page(summary).await.contains("Provisional"));
     assert!(page("/summary").await.contains("/summary?game=1\""));
+
+    // Movement needs the corners, which the game marked by hand has not got.
+    assert!(page(summary).await.contains("11 m"), "5.5 s at 2 m/s");
+    assert!(page("/summary").await.contains("2.00 m/s"));
+    assert!(page("/games/2/summary").await.contains("no rallies yet"));
 }

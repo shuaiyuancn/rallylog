@@ -8,6 +8,7 @@ use tokio::sync::watch;
 use tracing::{error, info, warn};
 
 use crate::AppState;
+use crate::movement;
 
 /// How many earlier camera positions a new game is compared with.
 const MAX_VIEWS: usize = 5;
@@ -144,9 +145,10 @@ fn detect(state: &AppState, game: &Game) -> Result<Save, String> {
     };
     let json = court.clone();
     let court = serde_json::from_str(&court).map_err(|e| e.to_string())?;
-    let found: Vec<NewRallyCandidate> = state
-        .detect
-        .detect(Path::new(proxy), &court)?
+    let found = state.detect.detect(Path::new(proxy), &court)?;
+    let track = movement::to_json(&found.track).map_err(|e| e.to_string())?;
+    let candidates: Vec<NewRallyCandidate> = found
+        .suggestions
         .iter()
         .map(|s| NewRallyCandidate {
             start_s: s.start_s,
@@ -157,7 +159,8 @@ fn detect(state: &AppState, game: &Game) -> Result<Save, String> {
     Ok(Box::new(move |store| {
         // If the user has marked the court meanwhile, that queued a new search.
         if marked || store.adopt_court(game_id, &json)? {
-            store.replace_candidates(game_id, &found)?;
+            store.replace_candidates(game_id, &candidates)?;
+            store.set_track(game_id, &track)?;
         }
         Ok(())
     }))

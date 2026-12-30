@@ -16,3 +16,8 @@
 .pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 1rem; }
 td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; }
 .wide { overflow-x: auto; }
+.court { display: block; width: 100%; max-width: 330px; height: auto; background: #f7f7f7; }
+.court line { stroke: #999; stroke-width: 1.5; }
+.court line.net { stroke: #333; stroke-width: 4; }
+.court .cell { fill: #1f4e96; }
+.court circle { fill: #f0b04a; stroke: #fff; stroke-width: 2; }

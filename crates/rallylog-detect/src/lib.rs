@@ -17,10 +17,10 @@ use thiserror::Error;
 
 pub use court::{Court, InvalidCourt};
 pub use segment::Suggestion;
-use track::{HEIGHT, Tracker, WIDTH, background};
+use track::{HEIGHT, Player, Tracker, WIDTH, background};
 
 /// Frames analysed per second.
-const FPS: f64 = 10.0;
+pub const FPS: f64 = 10.0;
 /// Seconds between the pictures that make up the background.
 const BACKGROUND_EVERY_S: f64 = 4.0;
 /// The player has to be visible in at least this share of the frames.
@@ -34,14 +34,34 @@ pub enum DetectError {
     NoPlayer,
 }
 
-/// Finds the rallies in a video filmed by a fixed camera, in order.
-pub fn detect(video: &Path, court: &Court) -> Result<Vec<Suggestion>, DetectError> {
-    Ok(segment::suggest(&features(video, court)?))
+/// What was found in a video.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Found {
+    /// In order.
+    pub suggestions: Vec<Suggestion>,
+    /// Where the player's feet were, [`FPS`] times a second: metres from the
+    /// left sideline and from the baseline, as measured, without smoothing.
+    /// `None` where nobody was seen.
+    pub track: Vec<Option<[f64; 2]>>,
+}
+
+/// Finds the rallies in a video filmed by a fixed camera, and the player's
+/// position all through it.
+pub fn detect(video: &Path, court: &Court) -> Result<Found, DetectError> {
+    let track = follow(video, court)?;
+    Ok(Found {
+        suggestions: segment::suggest(&model::features(&track)),
+        track: track.iter().map(|p| p.map(|p| p.at)).collect(),
+    })
 }
 
 /// What the model sees: one row of numbers for every tenth of a second.
 #[doc(hidden)]
 pub fn features(video: &Path, court: &Court) -> Result<Vec<[f64; model::FEATURES]>, DetectError> {
+    Ok(model::features(&follow(video, court)?))
+}
+
+fn follow(video: &Path, court: &Court) -> Result<Vec<Option<Player>>, DetectError> {
     let options = GrayOptions {
         width: WIDTH,
         height: HEIGHT,
@@ -66,5 +86,5 @@ pub fn features(video: &Path, court: &Court) -> Result<Vec<[f64; model::FEATURES
     if found == 0 || (found as f64) < MIN_FOUND * track.len() as f64 {
         return Err(DetectError::NoPlayer);
     }
-    Ok(model::features(&track))
+    Ok(track)
 }

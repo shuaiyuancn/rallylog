@@ -1,8 +1,8 @@
 //! What the rallies say about one session, and about several.
 //!
 //! Suggested rallies that the user has not checked count too, and the pages
-//! then call their results provisional. Only start and end times are used, so a
-//! rest is simply the time between two rallies. A missing rally makes one rest
+//! then call their results provisional. A rest is simply the time between two
+//! rallies. A missing rally makes one rest
 //! too long, which is why the pages show medians and say when a session looks
 //! incomplete.
 
@@ -12,8 +12,10 @@ use axum::extract::{Path, RawQuery, State};
 use axum::response::Html;
 use maud::{Html as MaudHtml, html};
 use rallylog_core::{Game, GameId, Store, StoreError};
+use tracing::warn;
 
 use crate::AppState;
+use crate::movement::{self, Movement, Track};
 use crate::web::{AppError, layout};
 
 const STYLE: MaudHtml = MaudHtml::from_already_escaped_const(include_str!("../assets/summary.css"));
@@ -104,6 +106,54 @@ fn combine(mut rallies: Vec<Rally>, suggested: &[Rally]) -> Vec<Rally> {
     rallies
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Change {
+    Up,
+    Down,
+}
+
+/// Something measured for every rally whose halves are compared.
+struct Compared {
+    what: &'static str,
+    up: &'static str,
+    down: &'static str,
+    show: fn(f64) -> String,
+    pick: fn(&Stats) -> Option<&Halves>,
+}
+
+impl Compared {
+    fn word(&self, change: Change) -> &'static str {
+        match change {
+            Change::Up => self.up,
+            Change::Down => self.down,
+        }
+    }
+}
+
+const COMPARED: [Compared; 3] = [
+    Compared {
+        what: "Rallies",
+        up: "longer",
+        down: "shorter",
+        show: seconds,
+        pick: |s| s.length_halves.as_ref(),
+    },
+    Compared {
+        what: "Rests between rallies",
+        up: "longer",
+        down: "shorter",
+        show: seconds,
+        pick: |s| s.rest_halves.as_ref(),
+    },
+    Compared {
+        what: "Your average speeds in rallies",
+        up: "higher",
+        down: "lower",
+        show: speed,
+        pick: |s| s.speed_halves.as_ref(),
+    },
+];
+
 #[derive(Debug, Clone, PartialEq)]
 struct Halves {
     first: f64,
@@ -112,12 +162,12 @@ struct Halves {
 
 impl Halves {
     /// The change from the first half to the second, if it is worth a sentence.
-    fn notable(&self) -> Option<&'static str> {
+    fn notable(&self) -> Option<Change> {
         let change = (self.second - self.first) / self.first;
         if change >= NOTABLE_CHANGE {
-            Some("longer")
+            Some(Change::Up)
         } else if change <= -NOTABLE_CHANGE {
-            Some("shorter")
+            Some(Change::Down)
         } else {
             None
         }
@@ -138,11 +188,14 @@ struct Stats {
     groups: [usize; LENGTH_GROUPS.len() + 1],
     length_halves: Option<Halves>,
     rest_halves: Option<Halves>,
+    speed_halves: Option<Halves>,
+    /// `None` without a track.
+    movement: Option<Movement>,
 }
 
 impl Stats {
     /// `None` when nothing is marked.
-    fn new(rallies: &[Rally]) -> Option<Self> {
+    fn new(rallies: &[Rally], track: Option<&Track>) -> Option<Self> {
         let lengths: Vec<f64> = rallies.iter().map(Rally::length).collect();
         let rests: Vec<f64> = rallies
             .windows(2)
@@ -153,6 +206,7 @@ impl Stats {
         for length in &lengths {
             groups[LENGTH_GROUPS.iter().filter(|&end| length >= end).count()] += 1;
         }
+        let movement = track.and_then(|track| Movement::new(rallies, track));
         Some(Self {
             unchecked: rallies.iter().filter(|r| r.suggested).count(),
             play_s: lengths.iter().sum(),
@@ -162,8 +216,18 @@ impl Stats {
             groups,
             length_halves: halves(&lengths),
             rest_halves: halves(&rests),
+            speed_halves: movement.as_ref().and_then(|m| halves(&m.speeds())),
+            movement,
             lengths,
         })
+    }
+
+    fn median_speed(&self) -> Option<f64> {
+        median(&self.movement.as_ref()?.speeds())
+    }
+
+    fn median_return_s(&self) -> Option<f64> {
+        median(&self.movement.as_ref()?.returns_s)
     }
 
     fn incomplete(&self) -> bool {
@@ -171,7 +235,7 @@ impl Stats {
     }
 }
 
-fn median(values: &[f64]) -> Option<f64> {
+pub(crate) fn median(values: &[f64]) -> Option<f64> {
     let mut sorted = values.to_vec();
     sorted.sort_by(f64::total_cmp);
     let middle = sorted.len() / 2;
@@ -195,7 +259,7 @@ fn halves(values: &[f64]) -> Option<Halves> {
     (first > 0.0).then_some(Halves { first, second })
 }
 
-fn number(n: usize) -> f64 {
+pub(crate) fn number(n: usize) -> f64 {
     u32::try_from(n).map_or(f64::MAX, f64::from)
 }
 
@@ -205,6 +269,19 @@ fn mean(values: &[f64]) -> f64 {
 
 fn seconds(s: f64) -> String {
     format!("{s:.1} s")
+}
+
+fn speed(v: f64) -> String {
+    format!("{v:.2} m/s")
+}
+
+fn metres(m: f64) -> String {
+    format!("{m:.0} m")
+}
+
+/// A dash where something could not be measured.
+fn or_dash(value: Option<f64>, show: fn(f64) -> String) -> String {
+    value.map_or_else(|| "-".to_owned(), show)
 }
 
 fn clock(s: f64) -> String {
@@ -245,7 +322,7 @@ struct Bar {
 
 /// A round distance between grid lines that needs at most four of them.
 fn grid_step(max: f64) -> f64 {
-    [1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0]
+    [0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0]
         .into_iter()
         .find(|step| max / step <= 4.0)
         .unwrap_or(max / 4.0)
@@ -297,35 +374,46 @@ fn legend(unchecked: &str) -> MaudHtml {
 
 fn session_sentences(stats: &Stats) -> Vec<String> {
     let mut out = Vec::new();
-    for (what, halves) in [
-        ("Rallies", &stats.length_halves),
-        ("Rests between rallies", &stats.rest_halves),
-    ] {
-        if let Some(halves) = halves
+    for compared in &COMPARED {
+        if let Some(halves) = (compared.pick)(stats)
             && let Some(change) = halves.notable()
         {
             out.push(format!(
-                "{what} were {change} in the second half: a median of {}, against {} in the first half.",
-                seconds(halves.second),
-                seconds(halves.first)
+                "{} were {} in the second half: a median of {}, against {} in the first half.",
+                compared.what,
+                compared.word(change),
+                (compared.show)(halves.second),
+                (compared.show)(halves.first)
             ));
         }
     }
     out
 }
 
+/// The track of a game, if it was searched since tracks are kept.
+fn track(store: &Store, id: GameId) -> Result<Option<Track>, StoreError> {
+    let json = store.get_track(id)?;
+    Ok(json.and_then(|json| {
+        movement::parse(&json)
+            .inspect_err(|err| warn!(game_id = id.0, error = %err, "unreadable track"))
+            .ok()
+    }))
+}
+
 pub(crate) async fn session_page(
-    State(state): State<AppState>,
+    State(app): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<Html<String>, AppError> {
-    let store = Arc::clone(&state.store);
-    let (game, found) = tokio::task::spawn_blocking(move || {
+    let store = Arc::clone(&app.store);
+    let (game, found, stats, has_court) = tokio::task::spawn_blocking(move || {
         let guard = store.lock().expect("store lock poisoned");
         let Some(game) = guard.get_game(GameId(id))? else {
             return Ok(None);
         };
         let found = rallies(&guard, game.id)?;
-        Ok::<_, StoreError>(Some((game, found)))
+        let stats = Stats::new(&found, track(&guard, game.id)?.as_ref());
+        let has_court = guard.get_court(game.id)?.is_some();
+        Ok::<_, StoreError>(Some((game, found, stats, has_court)))
     })
     .await??
     .ok_or_else(|| AppError::NotFound(format!("Game {id} not found.")))?;
@@ -334,8 +422,21 @@ pub(crate) async fn session_page(
         style { (STYLE) }
         p { a href=(format!("/games/{id}")) { "Back to " (game.title) } }
         h2 { "Summary: " (game.title) }
-        @if let Some(stats) = Stats::new(&found) {
+        @if let Some(stats) = stats {
             (render_session(&game, &found, &stats))
+            @if let Some(movement) = &stats.movement {
+                (render_movement(movement, &stats))
+            } @else if game.proxy_path.is_some() {
+                h3 { "Your movement" }
+                p {
+                    a href=(format!("/games/{id}/review")) {
+                        @if has_court { "Search for rallies again" } @else { "Mark the court corners" }
+                    }
+                    " to see how far and how fast you moved."
+                }
+            }
+            h3 { "All rallies" }
+            div .wide { (rally_table(game.id, &found, stats.movement.as_ref())) }
         } @else {
             p { "There are no rallies yet." }
             @if game.proxy_path.is_some() {
@@ -435,15 +536,61 @@ fn render_session(game: &Game, rallies: &[Rally], stats: &Stats) -> MaudHtml {
                 }
             }
         }
-        h3 { "All rallies" }
-        (rally_table(game.id, rallies))
     }
 }
 
-fn rally_table(id: GameId, rallies: &[Rally]) -> MaudHtml {
+fn render_movement(movement: &Movement, stats: &Stats) -> MaudHtml {
+    let missing = movement.runs.iter().filter(|run| run.is_none()).count();
+    html! {
+        h3 { "Your movement" }
+        p .note {
+            "During rallies only, from where your feet are in the picture. Distances are good for \
+             comparing rallies and sessions, not exact."
+            @if missing > 0 {
+                " You were out of view too long in " (missing)
+                @if missing == 1 { " rally" } @else { " rallies" } ", not counted here."
+            }
+        }
+        dl .tiles {
+            div { dt { "Distance" } dd { (metres(movement.distance_m())) } }
+            div { dt { "Median speed" } dd { (or_dash(stats.median_speed(), speed)) } }
+            @if let Some(back) = stats.median_return_s() {
+                div { dt { "Back to your middle" } dd { (seconds(back)) } }
+            }
+        }
+        div .pair {
+            div {
+                (movement::heatmap(movement))
+                p .note { "The net is at the top. Darker means more time there." }
+            }
+            div {
+                (movement::zone_table(movement))
+                p .note {
+                    "The parts are thirds of the way from the baseline to the short service line. \
+                     Front includes everything nearer the net."
+                }
+                p .note {
+                    "The orange dot is your middle: where you were on average. The time back to it \
+                     counts from the farthest point of each move over 1.5 m away until you are \
+                     within 75 cm again."
+                }
+            }
+        }
+    }
+}
+
+fn rally_table(id: GameId, rallies: &[Rally], movement: Option<&Movement>) -> MaudHtml {
+    let run = |i: usize| movement.and_then(|m| m.runs[i]);
     html! {
         table {
-            thead { tr { th .n { "Rally" } th .n { "Starts at" } th .n { "Length" } th .n { "Rest after" } } }
+            thead {
+                tr {
+                    th .n { "Rally" } th .n { "Starts at" } th .n { "Length" } th .n { "Rest after" }
+                    @if movement.is_some() {
+                        th .n { "Distance" } th .n { "Average speed" } th .n { "Top speed" }
+                    }
+                }
+            }
             tbody {
                 @for (i, rally) in rallies.iter().enumerate() {
                     tr {
@@ -456,6 +603,11 @@ fn rally_table(id: GameId, rallies: &[Rally]) -> MaudHtml {
                         td .n {
                             @if let Some(next) = rallies.get(i + 1) { (seconds(next.start_s - rally.end_s)) }
                             @else { "-" }
+                        }
+                        @if movement.is_some() {
+                            td .n { (or_dash(run(i).map(|r| r.distance_m), metres)) }
+                            td .n { (or_dash(run(i).map(|r| r.speed), speed)) }
+                            td .n { (or_dash(run(i).map(|r| r.top_speed), |v| format!("{v:.1} m/s"))) }
                         }
                     }
                 }
@@ -471,8 +623,6 @@ struct Session {
     stats: Stats,
 }
 
-type PickHalves = fn(&Stats) -> Option<&Halves>;
-
 fn across_sentences(sessions: &[&Session]) -> Vec<String> {
     let mut out = Vec::new();
     if let Some((latest, earlier)) = sessions.split_last()
@@ -487,22 +637,23 @@ fn across_sentences(sessions: &[&Session]) -> Vec<String> {
             seconds(mean(&lengths))
         ));
     }
-    let halves: [(&str, PickHalves); 2] = [
-        ("Rallies", |s| s.length_halves.as_ref()),
-        ("Rests between rallies", |s| s.rest_halves.as_ref()),
-    ];
-    for (what, pick) in halves {
-        let compared: Vec<&Halves> = sessions.iter().filter_map(|s| pick(&s.stats)).collect();
-        for change in ["longer", "shorter"] {
-            let n = compared
+    for compared in &COMPARED {
+        let halves: Vec<&Halves> = sessions
+            .iter()
+            .filter_map(|s| (compared.pick)(&s.stats))
+            .collect();
+        for change in [Change::Up, Change::Down] {
+            let n = halves
                 .iter()
                 .filter(|h| h.notable() == Some(change))
                 .count();
-            if n >= 2 && 2 * n > compared.len() {
+            if n >= 2 && 2 * n > halves.len() {
                 out.push(format!(
-                    "{what} were at least {:.0}% {change} in the second half in {n} of {} sessions.",
+                    "{} were at least {:.0}% {} in the second half in {n} of {} sessions.",
+                    compared.what,
                     NOTABLE_CHANGE * 100.0,
-                    compared.len()
+                    compared.word(change),
+                    halves.len()
                 ));
             }
         }
@@ -529,7 +680,7 @@ pub(crate) async fn across_page(
         let mut sessions = Vec::new();
         let mut unmarked = 0_usize;
         for game in guard.list_games()?.into_iter().rev() {
-            match Stats::new(&rallies(&guard, game.id)?) {
+            match Stats::new(&rallies(&guard, game.id)?, track(&guard, game.id)?.as_ref()) {
                 Some(measured) => sessions.push(Session {
                     game,
                     stats: measured,
@@ -576,7 +727,7 @@ fn render_across(
         .filter(|s| !s.stats.incomplete())
         .collect();
     let sentences = across_sentences(&full);
-    let bars = |value: fn(&Stats) -> Option<f64>| -> Vec<Bar> {
+    let bars = |value: fn(&Stats) -> Option<f64>, show: fn(f64) -> String| -> Vec<Bar> {
         sessions
             .iter()
             .enumerate()
@@ -586,7 +737,7 @@ fn render_across(
                 Some(Bar {
                     value,
                     label: (i + 1).to_string(),
-                    title: format!("{}: {}", s.game.title, seconds(value)),
+                    title: format!("{}: {}", s.game.title, show(value)),
                     unchecked: s.stats.unchecked > 0,
                     url: format!("/games/{}/summary", s.game.id.0),
                 })
@@ -625,11 +776,21 @@ fn render_across(
         div .pair {
             div {
                 h3 { "Median rally, in seconds" }
-                (bar_chart("Median rally in seconds, by session", 420.0, &bars(|s| Some(s.median_length_s))))
+                (bar_chart("Median rally in seconds, by session", 420.0, &bars(|s| Some(s.median_length_s), seconds)))
             }
             div {
                 h3 { "Median rest, in seconds" }
-                (bar_chart("Median rest in seconds, by session", 420.0, &bars(|s| s.median_rest_s)))
+                (bar_chart("Median rest in seconds, by session", 420.0, &bars(|s| s.median_rest_s, seconds)))
+            }
+            @if shown.iter().any(|s| s.stats.movement.is_some()) {
+                div {
+                    h3 { "Median speed in rallies, in m/s" }
+                    (bar_chart("Median speed in metres a second, by session", 420.0, &bars(Stats::median_speed, speed)))
+                }
+                div {
+                    h3 { "Time back to your middle, in seconds" }
+                    (bar_chart("Median time back to the middle in seconds, by session", 420.0, &bars(Stats::median_return_s, seconds)))
+                }
             }
         }
         @if unchecked > 0 { (legend("Not fully checked yet")) }
@@ -646,6 +807,7 @@ fn session_table(sessions: &[Session], is_chosen: &dyn Fn(&Session) -> bool) -> 
                         tr {
                             th { "Include" } th .n { "No." } th { "Session" } th .n { "Rallies" }
                             th .n { "To check" } th .n { "In play" } th .n { "Median rally" } th .n { "Longest" } th .n { "Median rest" }
+                            th .n { "Distance" } th .n { "Median speed" } th .n { "Back to middle" }
                         }
                     }
                     tbody {
@@ -665,7 +827,10 @@ fn session_table(sessions: &[Session], is_chosen: &dyn Fn(&Session) -> bool) -> 
                                 td .n { (clock(s.stats.play_s)) }
                                 td .n { (seconds(s.stats.median_length_s)) }
                                 td .n { (seconds(s.stats.lengths[s.stats.longest])) }
-                                td .n { (s.stats.median_rest_s.map_or_else(|| "-".to_owned(), seconds)) }
+                                td .n { (or_dash(s.stats.median_rest_s, seconds)) }
+                                td .n { (or_dash(s.stats.movement.as_ref().map(Movement::distance_m), metres)) }
+                                td .n { (or_dash(s.stats.median_speed(), speed)) }
+                                td .n { (or_dash(s.stats.median_return_s(), seconds)) }
                             }
                         }
                     }
@@ -703,13 +868,11 @@ mod tests {
 
     #[test]
     fn a_session_is_measured_from_its_marks() {
-        assert!(Stats::new(&[]).is_none());
-        let stats = Stats::new(&rallies(&[
-            (4.0, 10.0),
-            (25.0, 60.0),
-            (7.0, 12.0),
-            (5.0, 0.0),
-        ]))
+        assert!(Stats::new(&[], None).is_none());
+        let stats = Stats::new(
+            &rallies(&[(4.0, 10.0), (25.0, 60.0), (7.0, 12.0), (5.0, 0.0)]),
+            None,
+        )
         .expect("stats");
         assert!(near(stats.play_s, 41.0));
         assert!(near(stats.median_length_s, 6.0));
@@ -719,7 +882,7 @@ mod tests {
         assert!(stats.incomplete());
         assert_eq!(session_sentences(&stats), Vec::<String>::new());
 
-        let one = Stats::new(&rallies(&[(4.0, 0.0)])).expect("stats");
+        let one = Stats::new(&rallies(&[(4.0, 0.0)]), None).expect("stats");
         assert_eq!(one.median_rest_s, None);
     }
 
@@ -727,14 +890,14 @@ mod tests {
     fn halves_are_compared_only_with_enough_rallies_and_change() {
         let mut times = vec![(6.0, 10.0); 11];
         times.extend([(6.5, 15.0); 11]);
-        let stats = Stats::new(&rallies(&times)).expect("stats");
+        let stats = Stats::new(&rallies(&times), None).expect("stats");
         assert_eq!(
             session_sentences(&stats),
             ["Rests between rallies were longer in the second half: \
                  a median of 15.0 s, against 10.0 s in the first half."]
         );
         assert!(
-            Stats::new(&rallies(&times[2..20]))
+            Stats::new(&rallies(&times[2..20]), None)
                 .expect("stats")
                 .rest_halves
                 .is_none()
@@ -753,7 +916,7 @@ mod tests {
                 created_at: String::new(),
                 find_rallies: false,
             },
-            stats: Stats::new(&rallies(&[(length, 10.0); 21])).expect("stats"),
+            stats: Stats::new(&rallies(&[(length, 10.0); 21]), None).expect("stats"),
         };
         let all = [
             session(1, 5.0),
