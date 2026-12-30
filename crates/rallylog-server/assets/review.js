@@ -90,22 +90,41 @@
   const unanswered = () =>
     suggestions.filter((s) => !s.rejected && !rallies.some((r) => covers(r, s)));
 
-  // Turns the picked suggestion into a rally, with the given times if any.
-  function confirmPicked(times = {}) {
-    const { start_s, end_s } = picked;
+  // A rally at a suggestion, with the given times if any. It gives way to the
+  // rallies around it, which the user has set.
+  function rallyAt({ start_s, end_s }, list, times = {}) {
+    const rally = { start_s, end_s, ...times };
+    const middle = (start_s + end_s) / 2;
+    for (const other of list) {
+      if (overlap(other, rally) <= 0) continue;
+      if (other.end_s < middle) rally.start_s = other.end_s;
+      else if (other.start_s > middle) rally.end_s = other.start_s;
+    }
+    return rally;
+  }
+
+  function confirmPicked(times) {
+    const suggestion = picked;
     edit((list) => {
-      const rally = { start_s, end_s, ...times };
-      // Give way to the marks around it, which the user has set.
-      const middle = (start_s + end_s) / 2;
-      for (const other of list) {
-        if (overlap(other, rally) <= 0) continue;
-        if (other.end_s < middle) rally.start_s = other.end_s;
-        else if (other.start_s > middle) rally.end_s = other.start_s;
-      }
+      const rally = rallyAt(suggestion, list, times);
       list.push(rally);
       return rally;
     });
   }
+
+  const percent = (s) => Math.round(s.probability * 100);
+  const likely = () => left.filter((s) => percent(s) >= Number($("at-least").value));
+
+  function drawConfirmAll() {
+    const count = likely().length;
+    $("confirm-all").textContent = `Confirm all ${count}`;
+    $("confirm-all").disabled = !count;
+  }
+
+  $("at-least").addEventListener("change", () => {
+    drawConfirmAll();
+    $("at-least").blur(); // Back to the keys of the page.
+  });
 
   function pick(suggestion) {
     picked = suggestion;
@@ -310,6 +329,14 @@
       // Still picked if the marks around it left no room.
       if (!picked && unanswered().length) pickAfter(start_s);
     },
+    "confirm-all"() {
+      const all = likely();
+      if (!all.length) return;
+      edit((list) => {
+        list.push(...all.map((s) => rallyAt(s, list)));
+        return null;
+      });
+    },
     reject() {
       if (!picked) return say("Pick a suggestion first");
       const suggestion = picked;
@@ -486,8 +513,9 @@
     left = unanswered();
     $("count").textContent = rallies.length;
     $("answering").hidden = !left.length;
+    drawConfirmAll();
     $("left").textContent = left.length
-      ? `${left.length} suggested, not checked yet. The percentage is a rough chance that the suggestion is right to within a second.`
+      ? `${left.length} suggested, not checked yet. The percentage is the chance that you will accept it as it is, judged by your answers so far.`
       : "";
     const rows = rallies.map((r, i) => [
       r.start_s,
@@ -496,8 +524,7 @@
       ),
     ]);
     for (const s of left) {
-      const chance = `${Math.round(s.probability * 100)}%`;
-      rows.push([s.start_s, row(["?", times(s), chance], "suggestion", s === picked, () => pick(s))]);
+      rows.push([s.start_s, row(["?", times(s), `${percent(s)}%`], "suggestion", s === picked, () => pick(s))]);
     }
     rows.sort((a, b) => a[0] - b[0]);
     $("list").replaceChildren(...rows.map(([, item]) => item));
@@ -582,7 +609,7 @@
 
   document.addEventListener("keydown", (event) => {
     const key = event.key.toLowerCase();
-    if (event.altKey || event.metaKey) return;
+    if (event.altKey || event.metaKey || event.target.closest("select")) return;
     // A button reached with Tab keeps its usual keys.
     if (event.target.closest("button, a") && (key === " " || key === "enter")) return;
 

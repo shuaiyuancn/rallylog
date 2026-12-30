@@ -250,6 +250,15 @@ pub(crate) async fn page(
                     (button("confirm", "Correct", "Y"))
                     (button("reject", "Not a rally", "N"))
                     (button("next", "Next", "J"))
+                    label {
+                        "At least "
+                        select #at-least {
+                            @for percent in [95, 90, 85, 80, 70] {
+                                option value=(percent) selected[percent == 90] { (percent) "%" }
+                            }
+                        }
+                    }
+                    button #confirm-all type="button" data-action="confirm-all" {}
                 }
                 div .controls {
                     button #mark-court type="button" data-action="mark-court" disabled { "Suggest rallies" }

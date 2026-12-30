@@ -206,7 +206,7 @@ pub struct RallyCandidate {
     pub id: CandidateId,
     pub start_s: f64,
     pub end_s: f64,
-    /// Chance that this is exactly one rally, with both ends within a second.
+    /// Chance that the user accepts this as one rally without changing it.
     pub probability: f64,
     pub rejected: bool,
 }

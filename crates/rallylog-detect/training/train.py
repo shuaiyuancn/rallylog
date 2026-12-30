@@ -2,7 +2,11 @@
 
 Usage: python3 train.py DIRECTORY
 
-DIRECTORY holds one GAME.csv for each game in rallies.json, written by
+rallies.json holds rallies the user marked by hand, and teaches the model where
+rallies are. answers.json holds suggestions the user has checked, and whether
+they accepted them without a change. It teaches the model its probabilities.
+
+DIRECTORY holds one GAME.csv for each game in both files, written by
 `cargo run --release --example features -- VIDEO CORNERS > GAME.csv`.
 Needs numpy and scikit-learn.
 """
@@ -14,6 +18,7 @@ from pathlib import Path
 import numpy as np
 from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import StratifiedKFold, cross_val_predict
 
 HERE = Path(__file__).parent
 TARGETS = ("play", "start", "end")
@@ -100,43 +105,56 @@ def export(classifier):
     return {"base": float(classifier._baseline_prediction[0, 0]), "trees": trees}
 
 
+def answered(model, directory):
+    """The evidence for every suggestion the user has checked, and the answer."""
+    evidence, accepted = [], []
+    for name, answers in json.loads((HERE / "answers.json").read_text()).items():
+        found = suggest(model, np.loadtxt(directory / f"{name}.csv", delimiter=","))
+        matched = 0
+        for start, end, yes in answers:
+            for suggestion in found:
+                # An answer says nothing about a suggestion with other times.
+                if exact(suggestion, [(start, end)]):
+                    evidence.append(suggestion[2])
+                    accepted.append(yes)
+                    matched += 1
+        print(f"{name}: {matched} of {len(answers)} answers still fit a suggestion")
+    return np.array(evidence), np.array(accepted)
+
+
 def main():
-    games = load(Path(sys.argv[1]))
+    directory = Path(sys.argv[1])
+    games = load(directory)
 
     # Suggestions for each game from a model that only saw the other games.
-    evidence, right, group = [], [], []
     for name, (rows, _, rallies) in games.items():
         found = suggest(fit([game for other, game in games.items() if other != name]), rows)
         overlap = [[min(b, d) - max(a, c) > 0.3 * (b - a) for c, d, _ in found] for a, b in rallies]
         overlap = np.array(overlap)
-        good = [exact(suggestion, rallies) for suggestion in found]
         print(
             f"{name}: {len(rallies)} rallies, {len(found)} suggestions, "
-            f"{overlap.any(1).sum()} rallies found, {sum(good)} suggestions exact, "
+            f"{overlap.any(1).sum()} rallies found, "
+            f"{sum(exact(suggestion, rallies) for suggestion in found)} suggestions exact, "
             f"{(~overlap.any(0)).sum()} suggestions with no rally"
         )
-        evidence += [suggestion[2] for suggestion in found]
-        right += good
-        group += [name] * len(found)
-    evidence, right, group = np.array(evidence), np.array(right), np.array(group)
 
-    regression = lambda: LogisticRegression(C=0.3)
-    chance = np.zeros(len(right))
-    for name in games:
-        chance[group == name] = (
-            regression().fit(evidence[group != name], right[group != name])
-            .predict_proba(evidence[group == name])[:, 1]
-        )
-    print(f"Brier score {np.mean((chance - right) ** 2):.3f}, "
-          f"always saying the average {right.mean():.2f} scores {right.var():.3f}")
-    for low, high in ((0, 0.4), (0.4, 0.6), (0.6, 0.8), (0.8, 1)):
-        part = (chance >= low) & (chance < high)
-        if part.any():
-            print(f"  said {chance[part].mean():.0%}: {right[part].mean():.0%} exact ({part.sum()})")
+    final = fit([*games.values()])
+    evidence, accepted = answered(final, directory)
+    regression = LogisticRegression(C=0.3)
+    # The chance for each answer from a fit that did not see it.
+    folds = StratifiedKFold(8, shuffle=True, random_state=0)
+    chance = cross_val_predict(regression, evidence, accepted, cv=folds, method="predict_proba")[:, 1]
+    print(f"{accepted.mean():.0%} of {len(accepted)} accepted")
+    for limit in (0.7, 0.8, 0.9):
+        part = chance >= limit
+        print(f"  said {limit:.0%} or more: {accepted[part].mean():.0%} accepted ({part.sum()})")
+    regression.fit(evidence, accepted)
 
-    final = regression().fit(evidence, right)
-    model = {target: export(classifier) for target, classifier in fit([*games.values()]).items()}
-    model["exact"] = {"base": float(final.intercept_[0]), "weights": final.coef_[0].tolist()}
+    model = {target: export(classifier) for target, classifier in final.items()}
+    model["accept"] = {
+        "base": float(regression.intercept_[0]),
+        "weights": regression.coef_[0].tolist(),
+    }
     (HERE.parent / "src/model.json").write_text(json.dumps(model, separators=(",", ":")) + "\n")
 
 
