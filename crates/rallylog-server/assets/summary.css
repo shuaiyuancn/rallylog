@@ -8,7 +8,11 @@
 .chart text { font: 12px system-ui, sans-serif; fill: #555; }
 .chart rect.bar { fill: #1f4e96; }
 .chart rect.hit { fill: transparent; }
-.chart .item:hover rect.bar, .chart .item:focus rect.bar { fill: #5b8fd6; }
+.chart rect.unchecked { fill: #8db4e8; }
+.chart .item:hover rect.bar, .chart .item:focus rect.bar { fill: #f0b04a; }
+.legend .key { display: inline-block; width: 0.8rem; height: 0.8rem; margin-right: 0.4rem; background: #1f4e96; border-radius: 2px; }
+.legend .key.unchecked { margin-left: 1.2rem; background: #8db4e8; }
+.provisional { padding: 0.6rem 0.9rem; background: #fff6e0; border-left: 4px solid #f0b04a; }
 .pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 1rem; }
 td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; }
 .wide { overflow-x: auto; }

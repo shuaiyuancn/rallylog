@@ -107,6 +107,8 @@ pub struct Game {
     pub proxy_path: Option<String>,
     pub duration_s: Option<f64>,
     pub created_at: String,
+    /// Search for rallies without being asked, once the court is known.
+    pub find_rallies: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

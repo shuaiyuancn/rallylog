@@ -53,6 +53,9 @@ impl Ingest for MediaIngest {
 /// Finds rallies in a proxy.
 pub trait Detect: Send + Sync {
     fn detect(&self, proxy: &Path, court: &Court) -> Result<Vec<Suggestion>, String>;
+
+    /// Whether the camera stood in the same place for both proxies.
+    fn same_view(&self, a: &Path, b: &Path) -> Result<bool, String>;
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -61,5 +64,9 @@ pub struct LocalDetect;
 impl Detect for LocalDetect {
     fn detect(&self, proxy: &Path, court: &Court) -> Result<Vec<Suggestion>, String> {
         rallylog_detect::detect(proxy, court).map_err(|e| e.to_string())
+    }
+
+    fn same_view(&self, a: &Path, b: &Path) -> Result<bool, String> {
+        crate::view::same_view(a, b).map_err(|e| e.to_string())
     }
 }

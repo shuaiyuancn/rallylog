@@ -12,6 +12,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../migrations/0001_init.sql")),
     (2, include_str!("../migrations/0002_drop_audio_path.sql")),
     (3, include_str!("../migrations/0003_rally_candidates.sql")),
+    (4, include_str!("../migrations/0004_find_rallies.sql")),
 ];
 
 #[derive(Debug, Error)]
@@ -87,7 +88,7 @@ impl Store {
             .query_row(
                 "INSERT INTO games (title, original_path)
                  VALUES (?1, ?2)
-                 RETURNING id, title, original_path, proxy_path, duration_s, created_at",
+                 RETURNING id, title, original_path, proxy_path, duration_s, created_at, find_rallies",
                 params![title, original_path],
                 row_to_game,
             )
@@ -97,7 +98,7 @@ impl Store {
     pub fn get_game(&self, id: GameId) -> Result<Option<Game>, StoreError> {
         self.conn
             .query_row(
-                "SELECT id, title, original_path, proxy_path, duration_s, created_at
+                "SELECT id, title, original_path, proxy_path, duration_s, created_at, find_rallies
                  FROM games
                  WHERE id = ?1",
                 params![id.0],
@@ -109,7 +110,7 @@ impl Store {
 
     pub fn list_games(&self) -> Result<Vec<Game>, StoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, title, original_path, proxy_path, duration_s, created_at
+            "SELECT id, title, original_path, proxy_path, duration_s, created_at, find_rallies
              FROM games
              ORDER BY created_at DESC, id DESC",
         )?;
@@ -145,6 +146,21 @@ impl Store {
         let changed = self.conn.execute(
             "UPDATE games SET title = ?2 WHERE id = ?1",
             params![id.0, title],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound {
+                entity: "game",
+                id: id.0,
+            });
+        }
+        Ok(())
+    }
+
+    /// Asks for a search for rallies as soon as the court is known.
+    pub fn set_find_rallies(&self, id: GameId) -> Result<(), StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE games SET find_rallies = 1 WHERE id = ?1",
+            params![id.0],
         )?;
         if changed == 0 {
             return Err(StoreError::NotFound {
@@ -373,7 +389,29 @@ impl Store {
             .map_err(StoreError::from)
     }
 
-    /// Stores the corners and queues a search for rallies with them.
+    /// The corners and video of every other game that has both, newest first.
+    pub fn list_courts(&self, except: GameId) -> Result<Vec<(String, String)>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT court, proxy_path FROM games
+             WHERE court IS NOT NULL AND proxy_path IS NOT NULL AND id <> ?1
+             ORDER BY id DESC",
+        )?;
+        let rows = stmt.query_map(params![except.0], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Stores corners taken from another game. Returns whether they were
+    /// needed: corners the user has marked in the meantime stay.
+    pub fn adopt_court(&self, id: GameId, court: &str) -> Result<bool, StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE games SET court = ?2 WHERE id = ?1 AND court IS NULL",
+            params![id.0, court],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Stores the corners and queues a search for rallies with them. Games that
+    /// wait for corners get another try too, because these may fit them.
     pub fn set_court(&self, id: GameId, court: &str) -> Result<(), StoreError> {
         let tx = self.conn.unchecked_transaction()?;
         let changed = tx.execute(
@@ -394,6 +432,16 @@ impl Store {
                  SELECT 1 FROM jobs WHERE game_id = ?1 AND kind = ?2 AND status = ?3
              )",
             params![id.0, JobKind::Detect.as_str(), JobStatus::Queued.as_str()],
+        )?;
+        tx.execute(
+            "INSERT INTO jobs (game_id, kind, status)
+             SELECT id, ?1, ?2 FROM games
+             WHERE find_rallies = 1 AND court IS NULL AND proxy_path IS NOT NULL
+               AND NOT EXISTS (
+                 SELECT 1 FROM jobs WHERE game_id = games.id AND kind = ?1 AND status = ?2
+             )
+             ORDER BY id",
+            params![JobKind::Detect.as_str(), JobStatus::Queued.as_str()],
         )?;
         tx.commit()?;
         Ok(())
@@ -480,6 +528,7 @@ fn row_to_game(row: &Row<'_>) -> rusqlite::Result<Game> {
         proxy_path: row.get(3)?,
         duration_s: row.get(4)?,
         created_at: row.get(5)?,
+        find_rallies: row.get(6)?,
     })
 }
 
@@ -973,6 +1022,42 @@ mod tests {
             Err(StoreError::NotFound { entity: "game", .. })
         ));
         assert!(store.get_court(GameId(999)).is_err());
+    }
+
+    #[test]
+    fn new_corners_wake_the_games_that_wait_for_them() {
+        let store = Store::open_in_memory().unwrap();
+        let game = |find: bool, ready: bool| {
+            let id = store.create_game("G", "/v/o.mp4").unwrap().id;
+            if find {
+                store.set_find_rallies(id).unwrap();
+            }
+            if ready {
+                store.set_game_media(id, Some("/v/p.mp4"), None).unwrap();
+            }
+            id
+        };
+        let marked = game(true, true);
+        let waiting = game(true, true);
+        let by_hand = game(false, true);
+        let not_ready = game(true, false);
+        assert!(store.get_game(waiting).unwrap().unwrap().find_rallies);
+        assert!(!store.get_game(by_hand).unwrap().unwrap().find_rallies);
+
+        store.set_court(marked, "a").unwrap();
+        store.set_court(marked, "b").unwrap();
+        let jobs = |id| store.list_jobs(id).unwrap().len();
+        assert_eq!(
+            [marked, waiting, by_hand, not_ready].map(jobs),
+            [1, 1, 0, 0]
+        );
+
+        let courts = store.list_courts(waiting).unwrap();
+        assert_eq!(courts, [("b".to_owned(), "/v/p.mp4".to_owned())]);
+        assert!(store.adopt_court(waiting, "b").unwrap());
+        assert!(!store.adopt_court(marked, "c").unwrap());
+        assert_eq!(store.get_court(marked).unwrap().as_deref(), Some("b"));
+        assert!(store.set_find_rallies(GameId(999)).is_err());
     }
 
     #[test]
