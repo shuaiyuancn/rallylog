@@ -31,9 +31,10 @@ const FEWEST_EARLIER: usize = 3;
 /// Upper ends of the length groups, in seconds. The last group is open.
 const LENGTH_GROUPS: [f64; 3] = [5.0, 10.0, 20.0];
 
-/// How suggestions compared with rallies read from still pictures, in two games.
-const HOW_GOOD: &str = "In two trial games, about 1 in 10 rallies was missed and about 3 in 10 \
-     suggestions started or ended more than a second off.";
+/// How suggestions compared with the rallies the user marked in two games, each
+/// scored by a model trained on the other.
+const HOW_GOOD: &str = "In two games marked by hand, about 1 in 20 rallies was missed and about 4 in \
+     10 suggestions started or ended more than a second off.";
 
 /// A rally the user marked or confirmed, or a suggestion not checked yet.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -430,7 +431,7 @@ pub(crate) async fn session_page(
                 h3 { "Your movement" }
                 p {
                     a href=(format!("/games/{id}/review")) {
-                        @if has_court { "Search for rallies again" } @else { "Mark the court corners" }
+                        @if has_court { "Suggest rallies again" } @else { "Mark the court corners" }
                     }
                     " to see how far and how fast you moved."
                 }
