@@ -10,6 +10,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err("usage: detect VIDEO CORNERS".into());
     };
     let found = rallylog_detect::detect(video.as_ref(), &serde_json::from_str(&court)?)?;
-    println!("{}", serde_json::to_string_pretty(&found)?);
+    println!("{}", serde_json::to_string_pretty(&found.suggestions)?);
     Ok(())
 }

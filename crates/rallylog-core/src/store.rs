@@ -13,6 +13,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (2, include_str!("../migrations/0002_drop_audio_path.sql")),
     (3, include_str!("../migrations/0003_rally_candidates.sql")),
     (4, include_str!("../migrations/0004_find_rallies.sql")),
+    (5, include_str!("../migrations/0005_tracks.sql")),
 ];
 
 #[derive(Debug, Error)]
@@ -478,6 +479,28 @@ impl Store {
             }
         }
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Where the player was all through a game, as JSON.
+    pub fn get_track(&self, game_id: GameId) -> Result<Option<String>, StoreError> {
+        let track = self
+            .conn
+            .query_row(
+                "SELECT points FROM tracks WHERE game_id = ?1",
+                params![game_id.0],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(track)
+    }
+
+    pub fn set_track(&self, game_id: GameId, points: &str) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO tracks (game_id, points) VALUES (?1, ?2)
+             ON CONFLICT (game_id) DO UPDATE SET points = excluded.points",
+            params![game_id.0, points],
+        )?;
         Ok(())
     }
 

@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use rallylog_detect::{Court, Suggestion};
+use rallylog_detect::{Court, Found};
 use rallylog_media::{Hwaccel, ProxyOptions};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -50,9 +50,9 @@ impl Ingest for MediaIngest {
     }
 }
 
-/// Finds rallies in a proxy.
+/// Finds rallies and the player in a proxy.
 pub trait Detect: Send + Sync {
-    fn detect(&self, proxy: &Path, court: &Court) -> Result<Vec<Suggestion>, String>;
+    fn detect(&self, proxy: &Path, court: &Court) -> Result<Found, String>;
 
     /// Whether the camera stood in the same place for both proxies.
     fn same_view(&self, a: &Path, b: &Path) -> Result<bool, String>;
@@ -62,7 +62,7 @@ pub trait Detect: Send + Sync {
 pub struct LocalDetect;
 
 impl Detect for LocalDetect {
-    fn detect(&self, proxy: &Path, court: &Court) -> Result<Vec<Suggestion>, String> {
+    fn detect(&self, proxy: &Path, court: &Court) -> Result<Found, String> {
         rallylog_detect::detect(proxy, court).map_err(|e| e.to_string())
     }
 

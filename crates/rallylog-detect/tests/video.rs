@@ -44,7 +44,11 @@ fn reads_a_whole_video() {
     let rows = features(&video, &COURT).expect("features");
     assert!((199..=201).contains(&rows.len()), "got {}", rows.len());
     let found = detect(&video, &COURT).expect("detect");
-    for suggestion in found {
+    assert_eq!(found.track.len(), rows.len());
+    let across = |i: usize| found.track[i].expect("the player is in view")[0];
+    // The box swings right first, and is back on the left after 4.7 s.
+    assert!(across(16) > across(47) + 2.0);
+    for suggestion in found.suggestions {
         assert!(suggestion.start_s < suggestion.end_s && suggestion.end_s <= 20.0);
         assert!((0.0..=1.0).contains(&suggestion.probability));
     }
