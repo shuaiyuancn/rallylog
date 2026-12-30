@@ -15,7 +15,8 @@ use serde::Deserialize;
 use tokio::io::AsyncWriteExt;
 use tracing::error;
 
-use crate::{AppState, review, suggest, summary};
+use crate::export::Export;
+use crate::{AppState, export, review, suggest, summary};
 
 const UPLOAD_STYLE: MaudHtml =
     MaudHtml::from_already_escaped_const(include_str!("../assets/upload.css"));
@@ -44,6 +45,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/games/{id}/court", put(suggest::save_court))
         .route("/games/{id}/suggestions", get(suggest::list))
         .route("/games/{id}/suggestions/{suggestion}", put(suggest::answer))
+        .route("/games/{id}/export", post(export::start))
+        .route("/games/{id}/export/{name}", get(export::download))
         .route("/healthz", get(healthz))
         .with_state(state)
 }
@@ -122,7 +125,10 @@ async fn index(State(state): State<AppState>) -> Result<Html<String>, AppError> 
                 && guard.get_court(game.id)?.is_none();
             out.push(GameSummary {
                 game,
-                last_job: jobs.last().map(|j| (j.kind, j.status)),
+                last_job: jobs
+                    .iter()
+                    .rfind(|j| j.kind != JobKind::Export)
+                    .map(|j| (j.kind, j.status)),
                 needs_court,
                 marked: rallies.len() - unchecked,
                 unchecked,
@@ -352,23 +358,26 @@ async fn show_game(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<i64>,
 ) -> Result<Html<String>, AppError> {
-    let store = Arc::clone(&state.store);
-    let found =
-        tokio::task::spawn_blocking(move || -> Result<Option<(Game, Vec<Job>)>, StoreError> {
-            let guard = store.lock().expect("store lock poisoned");
+    let found = tokio::task::spawn_blocking(
+        move || -> Result<Option<(Game, Vec<Job>, Export)>, StoreError> {
+            let guard = state.store.lock().expect("store lock poisoned");
             let Some(game) = guard.get_game(GameId(id))? else {
                 return Ok(None);
             };
             let jobs = guard.list_jobs(game.id)?;
-            Ok(Some((game, jobs)))
-        })
-        .await??;
+            let rallies = guard.list_rallies(game.id)?;
+            drop(guard);
+            let export = Export::load(&state, game.id, &rallies, &jobs);
+            Ok(Some((game, jobs, export)))
+        },
+    )
+    .await??;
 
-    let Some((game, jobs)) = found else {
+    let Some((game, jobs, export)) = found else {
         return Err(AppError::NotFound(format!("Game {id} not found.")));
     };
 
-    Ok(Html(render_game(&game, &jobs).into_string()))
+    Ok(Html(render_game(&game, &jobs, &export).into_string()))
 }
 
 #[derive(Deserialize)]
@@ -555,7 +564,7 @@ fn render_index(games: &[GameSummary]) -> MaudHtml {
     )
 }
 
-fn render_game(game: &Game, jobs: &[Job]) -> MaudHtml {
+fn render_game(game: &Game, jobs: &[Job], export: &Export) -> MaudHtml {
     layout(
         &game.title,
         &html! {
@@ -567,6 +576,7 @@ fn render_game(game: &Game, jobs: &[Job]) -> MaudHtml {
                     " · "
                     a href=(format!("/games/{}/summary", game.id.0)) { "Summary" }
                 }
+                (export.render(game))
             }
             form method="post" action=(format!("/games/{}/title", game.id.0)) {
                 label {

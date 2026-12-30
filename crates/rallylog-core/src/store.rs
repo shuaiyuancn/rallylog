@@ -14,6 +14,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (3, include_str!("../migrations/0003_rally_candidates.sql")),
     (4, include_str!("../migrations/0004_find_rallies.sql")),
     (5, include_str!("../migrations/0005_tracks.sql")),
+    (6, include_str!("../migrations/0006_export_jobs.sql")),
 ];
 
 #[derive(Debug, Error)]
@@ -1018,6 +1019,7 @@ mod tests {
         assert_eq!(jobs[0].error.as_deref(), Some("boom"));
         let detect = store.enqueue_job(GameId(1), JobKind::Detect).unwrap();
         assert_eq!(detect.id, JobId(8));
+        store.enqueue_job(GameId(1), JobKind::Export).unwrap();
     }
 
     #[test]
