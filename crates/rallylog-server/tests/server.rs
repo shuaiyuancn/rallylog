@@ -780,7 +780,7 @@ struct FakeLabeler;
 
 impl Labeler for FakeLabeler {
     fn label(&self, clip: &[u8], choices: &[Ending]) -> Result<Answer, String> {
-        assert_ne!(clip, []);
+        assert_ne!(clip, b"");
         Ok(Answer {
             ending: choices[0],
             confidence: 0.7,
