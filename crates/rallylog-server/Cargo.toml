@@ -9,6 +9,7 @@ path = "src/main.rs"
 
 [dependencies]
 axum = { version = "0.8", features = ["multipart"] }
+base64 = "0.23"
 maud = "0.28"
 rallylog-core.workspace = true
 rallylog-detect.workspace = true
@@ -22,6 +23,7 @@ tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.7", features = ["fs"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ureq = { version = "3.6", features = ["json"] }
 zip = { version = "9.10", default-features = false }
 
 [dev-dependencies]

@@ -35,6 +35,7 @@
   let picked = null; // The suggestion being checked, instead of `selected`.
   let answersToSend = 0;
   let court = null;
+  let guesses = []; // What a hosted model says about how rallies ended.
 
   let stored = null; // What the server has. Null until loaded.
   let saving = false;
@@ -162,6 +163,26 @@
       return rally;
     });
     if (ending) askAfter(start_s);
+  }
+
+  const SAME_END = 1; // Seconds between a rally's end and the guess about it.
+  function guessFor(rally) {
+    if (!rally || rally.ending) return null;
+    const off = (guess) => Math.abs(guess.end_s - rally.end_s);
+    const near = guesses.filter((g) => off(g) <= SAME_END).sort((a, b) => off(a) - off(b));
+    return near[0] ?? null;
+  }
+  const describe = (guess) =>
+    `Gemini: ${ENDINGS[guess.ending]}, ${Math.round(guess.confidence * 100)}%`;
+
+  async function loadGuesses() {
+    try {
+      const response = await fetch(`${game}/labels`);
+      if (response.ok) guesses = await response.json();
+    } catch {
+      // They only help, so the page works without them.
+    }
+    if (guesses.length) drawMarks();
   }
 
   function pick(suggestion) {
@@ -434,6 +455,11 @@
   };
 
   for (const ending of Object.keys(ENDINGS)) actions[`end-${ending}`] = () => answer(ending);
+  actions["accept-guess"] = () => {
+    const guess = guessFor(rallies[selected]);
+    if (!guess) return say("There is no answer from Gemini here");
+    answer(guess.ending);
+  };
   actions["end-none"] = () => answer(null);
 
   // ---- Saving
@@ -483,6 +509,7 @@
       showSaved("Saved");
       drawMarks();
       loadSuggestions();
+      loadGuesses();
     } catch {
       showSaved("Could not load the marks. Reload the page.", true);
     }
@@ -556,13 +583,16 @@
     left = unanswered();
     $("count").textContent = rallies.length;
     $("answering").hidden = !left.length;
+    const guess = guessFor(rallies[selected]);
+    $("guessing").hidden = !guess;
+    if (guess) $("guess").textContent = `${describe(guess)}. ${guess.reason}`;
     drawConfirmAll();
     $("left").textContent = left.length
       ? `${left.length} suggested, not checked yet. The percentage is the chance that you will accept it as it is, judged by your answers so far.`
       : "";
     const rows = rallies.map((r, i) => [
       r.start_s,
-      row([i + 1, times(r), `${(r.end_s - r.start_s).toFixed(1)}s`, ENDINGS[r.ending] ?? ""], "", i === selected, () =>
+      row([i + 1, times(r), `${(r.end_s - r.start_s).toFixed(1)}s`, ENDINGS[r.ending] ?? (guessFor(r) ? describe(guessFor(r)) : "")], "", i === selected, () =>
         select(i),
       ),
     ]);
@@ -637,6 +667,7 @@
     y: actions.confirm,
     n: actions.reject,
     j: actions.next,
+    g: actions["accept-guess"],
     t: () => askAfter(selected === null ? now() : rallies[selected].start_s),
     0: actions["end-none"],
     1: actions["end-winner"],

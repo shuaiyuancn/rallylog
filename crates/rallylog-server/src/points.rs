@@ -63,7 +63,9 @@ impl Tally {
 #[derive(Debug, Clone, PartialEq)]
 struct Point {
     scored: ScoredRally,
+    /// From the user, or else from the model.
     ending: Option<Ending>,
+    guessed: bool,
     group: usize,
     /// The part of the half where the player was at the end.
     part: Option<(usize, bool)>,
@@ -101,16 +103,23 @@ impl Points {
             .into_iter()
             .zip(rallies)
             .enumerate()
-            .map(|(i, (scored, rally))| Point {
-                scored,
-                ending: rally.ending,
-                group: LENGTH_GROUPS
-                    .iter()
-                    .filter(|&end| rally.length() >= *end)
-                    .count(),
-                part: movement
-                    .and_then(|m| m.runs[i])
-                    .map(|run| movement::part(run.end)),
+            .map(|(i, (scored, rally))| {
+                // The serves know better than the model who won.
+                let guess = rally.guess.filter(|g| {
+                    scored.outcome == Outcome::Unknown || g.outcome() == scored.outcome
+                });
+                Point {
+                    scored,
+                    ending: rally.ending.or(guess),
+                    guessed: rally.ending.is_none() && guess.is_some(),
+                    group: LENGTH_GROUPS
+                        .iter()
+                        .filter(|&end| rally.length() >= *end)
+                        .count(),
+                    part: movement
+                        .and_then(|m| m.runs[i])
+                        .map(|run| movement::part(run.end)),
+                }
             })
             .collect();
         Some(Self { list })
@@ -126,6 +135,11 @@ impl Points {
 
     pub(crate) fn all(&self) -> Tally {
         self.tally(|_| true)
+    }
+
+    pub(crate) fn sure_outcome(&self, i: usize) -> Option<Outcome> {
+        let scored = &self.list.get(i)?.scored;
+        (scored.sure && self.reliable()).then_some(scored.outcome)
     }
 
     fn unsure(&self) -> usize {
@@ -171,8 +185,9 @@ impl Points {
                     Outcome::Unknown => "?",
                 })
                 @if let Some(ending) = point.ending {
-                    @if ending != Ending::Let { ": " (name(ending)) }
-                } @else if !scored.sure && scored.outcome != Outcome::Unknown { " (unsure)" }
+                    @if ending != Ending::Let { ": " (name(ending)) @if point.guessed { " (Gemini)" } }
+                }
+                @if (point.ending.is_none() || point.guessed) && !scored.sure && scored.outcome != Outcome::Unknown { " (unsure)" }
             }
             td .n { (show(scored.score_after)) }
         }
@@ -326,7 +341,15 @@ fn endings_table(games: &[&Points], url: Option<GameId>) -> MaudHtml {
             }
         }
     };
+    let guessed = games
+        .iter()
+        .flat_map(|game| &game.list)
+        .filter(|p| p.guessed)
+        .count();
     html! {
+        @if guessed > 0 {
+            p .note { (guessed) " of these are Gemini's answers, which you have not checked." }
+        }
         div .pair {
             div { (block(Outcome::Lost, "How you lost points")) }
             div { (block(Outcome::Won, "How you won points")) }
@@ -446,6 +469,7 @@ mod tests {
                 end_s: f64::from(i) * 11.0 + 8.0,
                 suggested: false,
                 ending: None,
+                guess: None,
             })
             .collect();
         let points = |rallies: &[Rally]| {
@@ -492,6 +516,7 @@ mod tests {
                 gap_after: false,
             },
             ending: None,
+            guessed: false,
             group: 0,
             part: None,
         };

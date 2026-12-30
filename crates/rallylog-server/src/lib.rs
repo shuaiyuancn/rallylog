@@ -1,5 +1,6 @@
 mod export;
 pub mod ingest;
+mod label;
 mod movement;
 mod points;
 mod review;
@@ -19,6 +20,7 @@ use rallylog_media::Hwaccel;
 use thiserror::Error;
 
 pub use ingest::{Detect, Ingest, IngestOutput, LocalDetect, MediaIngest};
+pub use label::{Answer, Gemini, Labeler};
 pub use web::build_router;
 pub use worker::{WorkerError, run_worker, run_worker_once};
 
@@ -92,6 +94,8 @@ pub struct AppState {
     pub data_dir: PathBuf,
     pub ingest: Arc<dyn Ingest>,
     pub detect: Arc<dyn Detect>,
+    /// Says how rallies ended. `None` unless the user has set a key.
+    pub labeler: Option<Arc<dyn Labeler>>,
 }
 
 impl AppState {
@@ -102,6 +106,7 @@ impl AppState {
             data_dir,
             ingest,
             detect: Arc::new(LocalDetect),
+            labeler: None,
         }
     }
 
@@ -109,5 +114,14 @@ impl AppState {
     #[must_use]
     pub fn with_detect(self, detect: Arc<dyn Detect>) -> Self {
         Self { detect, ..self }
+    }
+
+    /// Lets the user ask `labeler` how rallies ended.
+    #[must_use]
+    pub fn with_labeler(self, labeler: Arc<dyn Labeler>) -> Self {
+        Self {
+            labeler: Some(labeler),
+            ..self
+        }
     }
 }

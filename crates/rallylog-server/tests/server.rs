@@ -5,10 +5,12 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use http_body_util::BodyExt;
+use rallylog_core::Ending;
 use rallylog_core::{GameId, JobKind, JobStatus, Store};
 use rallylog_detect::{Court, Found, Suggestion};
 use rallylog_server::{
-    AppState, Detect, Ingest, IngestOutput, build_router, run_worker, run_worker_once,
+    Answer, AppState, Detect, Ingest, IngestOutput, Labeler, build_router, run_worker,
+    run_worker_once,
 };
 use tempfile::TempDir;
 use tokio::sync::watch;
@@ -771,4 +773,82 @@ async fn confirmed_rallies_are_exported() {
     assert_eq!(save(&app, marks, fewer).await, StatusCode::NO_CONTENT);
     let page = text_at(&app, "/games/1").await.1;
     assert!(page.contains("have changed") && page.contains("Make files of"));
+}
+
+/// Says that every rally ended with the first answer allowed.
+struct FakeLabeler;
+
+impl Labeler for FakeLabeler {
+    fn label(&self, clip: &[u8], choices: &[Ending]) -> Result<Answer, String> {
+        assert_ne!(clip, b"");
+        Ok(Answer {
+            ending: choices[0],
+            confidence: 0.7,
+            reason: "It looked like it.".to_owned(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_model_is_asked_only_when_the_user_wants_it() {
+    let (dir, state) = test_state(Arc::new(FakeIngest::succeeding(60.0)));
+    let plain = build_router(state.clone());
+    let state = state.with_labeler(Arc::new(FakeLabeler));
+    let app = build_router(state.clone());
+    let upload = multipart_upload_request("Game", "game.mp4", b"video");
+    app.clone().oneshot(upload).await.expect("upload");
+    run_worker_once(&state).await.expect("run worker once");
+    let marks = r#"[{"start_s":1.0,"end_s":4.0},{"start_s":6.0,"end_s":9.0,"ending":"out"}]"#;
+    assert_eq!(save(&app, "[]", marks).await, StatusCode::NO_CONTENT);
+
+    let page = async |app: &axum::Router, uri: &str| {
+        let resp = app.clone().oneshot(get_request(uri)).await.expect("get");
+        response_text(resp).await
+    };
+    let ask = async |app: &axum::Router| {
+        let request = Request::post("/games/1/labels")
+            .body(Body::empty())
+            .expect("request");
+        app.clone().oneshot(request).await.expect("post").status()
+    };
+    // Without a key there is nothing to press.
+    assert!(!page(&plain, "/games/1").await.contains("Gemini"));
+    assert_eq!(ask(&plain).await, StatusCode::BAD_REQUEST);
+    // With one, nothing is sent until the user presses the button.
+    assert!(
+        page(&app, "/games/1")
+            .await
+            .contains("Send 1 short clip to Gemini")
+    );
+    assert!(!run_worker_once(&state).await.expect("run worker once"));
+
+    let proxy = std::fs::read_dir(dir.path().join("games/1"))
+        .expect("game directory")
+        .map(|entry| entry.expect("entry").path())
+        .find(|path| path.to_string_lossy().contains("proxy"))
+        .expect("the proxy");
+    let filmed = std::process::Command::new("ffmpeg")
+        .args(["-nostdin", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+        .args(["color=c=gray:size=320x180:rate=10:duration=10", "-f", "mp4"])
+        .arg(proxy)
+        .status();
+    let Ok(status) = filmed else {
+        eprintln!("skipping: ffmpeg not found in PATH");
+        return;
+    };
+    assert!(status.success());
+    assert_eq!(ask(&app).await, StatusCode::SEE_OTHER);
+    assert!(run_worker_once(&state).await.expect("run worker once"));
+    let guesses: serde_json::Value =
+        serde_json::from_str(&page(&app, "/games/1/labels").await).expect("json");
+    assert_eq!(guesses.as_array().expect("array").len(), 1);
+    assert_eq!(guesses[0]["ending"], "winner");
+    // The user's own marks stay as they are.
+    assert_eq!(saved(&app).await[0]["ending"], serde_json::Value::Null);
+    assert!(
+        page(&app, "/games/1")
+            .await
+            .contains("Gemini has answered for 1 rally")
+    );
+    assert!(!page(&app, "/games/1").await.contains("short clip"));
 }

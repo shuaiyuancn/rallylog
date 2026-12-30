@@ -332,6 +332,7 @@ mod tests {
             end_s,
             suggested: false,
             ending: None,
+            guess: None,
         }
     }
 

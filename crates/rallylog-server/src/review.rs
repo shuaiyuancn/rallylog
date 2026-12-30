@@ -289,6 +289,10 @@ pub(crate) async fn page(
                     (button("remove", "Delete", "Del"))
                 }
                 (ending_buttons())
+                div #guessing .controls hidden {
+                    span #guess {}
+                    (button("accept-guess", "Correct", "G"))
+                }
                 div #answering .controls hidden {
                     span { "Suggestion:" }
                     (button("confirm", "Correct", "Y"))

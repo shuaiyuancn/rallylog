@@ -165,6 +165,7 @@ pub enum JobKind {
     Ingest,
     Detect,
     Export,
+    Label,
 }
 
 impl JobKind {
@@ -174,6 +175,7 @@ impl JobKind {
             Self::Ingest => "ingest",
             Self::Detect => "detect",
             Self::Export => "export",
+            Self::Label => "label",
         }
     }
 
@@ -183,6 +185,7 @@ impl JobKind {
             "ingest" => Some(Self::Ingest),
             "detect" => Some(Self::Detect),
             "export" => Some(Self::Export),
+            "label" => Some(Self::Label),
             _ => None,
         }
     }
@@ -252,6 +255,16 @@ pub struct NewRally {
     pub serve_court: Option<ServeCourt>,
     pub outcome: Option<Outcome>,
     pub ending: Option<Ending>,
+}
+
+/// How a hosted model thinks that the rally ending at `end_s` ended.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EndingGuess {
+    pub end_s: f64,
+    pub ending: Ending,
+    /// The model's own estimate, from 0 to 1.
+    pub confidence: f64,
+    pub reason: String,
 }
 
 /// A suggested rally. The user confirms it by storing a [`Rally`] that covers it.

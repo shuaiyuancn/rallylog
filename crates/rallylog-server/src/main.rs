@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rallylog_core::Store;
-use rallylog_server::{AppState, Config, MediaIngest, build_router, run_worker};
+use rallylog_server::{AppState, Config, Gemini, MediaIngest, build_router, run_worker};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing::{error, info};
@@ -28,7 +28,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 
     let ingest = Arc::new(MediaIngest::new(config.hwaccel));
-    let state = AppState::new(store, config.data_dir.clone(), ingest);
+    let mut state = AppState::new(store, config.data_dir.clone(), ingest);
+    let key = std::env::var("GEMINI_API_KEY").unwrap_or_default();
+    if !key.trim().is_empty() {
+        info!("a Gemini key is set, so games offer to ask how rallies ended");
+        state = state.with_labeler(Arc::new(Gemini::new(key.trim().to_owned())));
+    }
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let worker_handle = tokio::spawn(run_worker(
