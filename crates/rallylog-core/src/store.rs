@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use thiserror::Error;
 
 use crate::model::{
-    CandidateId, Game, GameId, Job, JobId, JobKind, JobStatus, NewRally, NewRallyCandidate,
+    CandidateId, Ending, Game, GameId, Job, JobId, JobKind, JobStatus, NewRally, NewRallyCandidate,
     Outcome, Rally, RallyCandidate, RallyId, ServeCourt, Side,
 };
 
@@ -15,6 +15,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (4, include_str!("../migrations/0004_find_rallies.sql")),
     (5, include_str!("../migrations/0005_tracks.sql")),
     (6, include_str!("../migrations/0006_export_jobs.sql")),
+    (7, include_str!("../migrations/0007_endings.sql")),
 ];
 
 #[derive(Debug, Error)]
@@ -324,8 +325,8 @@ impl Store {
 
         {
             let mut stmt = tx.prepare(
-                "INSERT INTO rallies (game_id, rally_index, start_s, end_s, server, serve_court, outcome)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO rallies (game_id, rally_index, start_s, end_s, server, serve_court, outcome, ending)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )?;
 
             for rally in rallies {
@@ -337,6 +338,7 @@ impl Store {
                     rally.server.map(Side::as_str),
                     rally.serve_court.map(ServeCourt::as_str),
                     rally.outcome.map(Outcome::as_str),
+                    rally.ending.map(Ending::as_str),
                 ])?;
             }
         }
@@ -347,7 +349,7 @@ impl Store {
 
     pub fn list_rallies(&self, game_id: GameId) -> Result<Vec<Rally>, StoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, game_id, rally_index, start_s, end_s, server, serve_court, outcome
+            "SELECT id, game_id, rally_index, start_s, end_s, server, serve_court, outcome, ending
              FROM rallies
              WHERE game_id = ?1
              ORDER BY rally_index ASC",
@@ -611,6 +613,7 @@ struct RawRally {
     server: Option<String>,
     serve_court: Option<String>,
     outcome: Option<String>,
+    ending: Option<String>,
 }
 
 fn row_to_raw_rally(row: &Row<'_>) -> rusqlite::Result<RawRally> {
@@ -623,6 +626,7 @@ fn row_to_raw_rally(row: &Row<'_>) -> rusqlite::Result<RawRally> {
         server: row.get(5)?,
         serve_court: row.get(6)?,
         outcome: row.get(7)?,
+        ending: row.get(8)?,
     })
 }
 
@@ -657,6 +661,15 @@ impl TryFrom<RawRally> for Rally {
                 })
             })
             .transpose()?;
+        let ending = raw
+            .ending
+            .map(|s| {
+                Ending::parse(&s).ok_or(StoreError::InvalidValue {
+                    column: "rallies.ending",
+                    value: s,
+                })
+            })
+            .transpose()?;
 
         Ok(Self {
             id: RallyId(raw.id),
@@ -667,6 +680,7 @@ impl TryFrom<RawRally> for Rally {
             server,
             serve_court,
             outcome,
+            ending,
         })
     }
 }
@@ -924,6 +938,7 @@ mod tests {
                 server: Some(Side::Far),
                 serve_court: Some(ServeCourt::Left),
                 outcome: Some(Outcome::Lost),
+                ending: Some(Ending::Net),
             },
             NewRally {
                 index: 0,
@@ -932,6 +947,7 @@ mod tests {
                 server: Some(Side::Near),
                 serve_court: Some(ServeCourt::Right),
                 outcome: Some(Outcome::Won),
+                ending: None,
             },
         ];
         store.insert_rallies(g1.id, &initial).unwrap();
@@ -947,6 +963,7 @@ mod tests {
                     server: None,
                     serve_court: None,
                     outcome: Some(Outcome::Unknown),
+                    ending: None,
                 }],
             )
             .unwrap();
@@ -961,6 +978,8 @@ mod tests {
         assert_eq!(listed[1].server, Some(Side::Far));
         assert_eq!(listed[1].serve_court, Some(ServeCourt::Left));
         assert_eq!(listed[1].outcome, Some(Outcome::Lost));
+        assert_eq!(listed[0].ending, None);
+        assert_eq!(listed[1].ending, Some(Ending::Net));
 
         // Replace g1's rallies with a new set.
         let replacement = vec![NewRally {
@@ -970,6 +989,7 @@ mod tests {
             server: Some(Side::Near),
             serve_court: Some(ServeCourt::Right),
             outcome: Some(Outcome::Let),
+            ending: None,
         }];
         store.insert_rallies(g1.id, &replacement).unwrap();
 

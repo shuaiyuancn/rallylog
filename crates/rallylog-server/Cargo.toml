@@ -13,6 +13,7 @@ maud = "0.28"
 rallylog-core.workspace = true
 rallylog-detect.workspace = true
 rallylog-media.workspace = true
+rallylog-score.workspace = true
 serde.workspace = true
 serde_json = "1"
 thiserror.workspace = true

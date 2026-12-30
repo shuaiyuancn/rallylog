@@ -11,6 +11,15 @@
   const NEAR_WINDOW = 60;
   const RETRY_MS = 3000;
   const SEARCH_POLL_MS = 2000;
+  const SHOWN_ENDING = 4; // Seconds of a rally to play when asking how it ended.
+  const ENDINGS = {
+    winner: "won: my winner",
+    their_mistake: "won: their mistake",
+    their_winner: "lost: their winner",
+    net: "lost: net",
+    out: "lost: out",
+    let: "replayed",
+  };
   const AROUND = 1; // Seconds shown before and after a suggestion.
 
   // The marks: `rallies` is sorted and never overlaps, `open` is a start
@@ -36,7 +45,7 @@
   const now = () => round(video.currentTime);
   const same = (a, b) =>
     a.length === b.length &&
-    a.every((r, i) => r.start_s === b[i].start_s && r.end_s === b[i].end_s);
+    a.every((r, i) => ["start_s", "end_s", "ending"].every((key) => r[key] === b[i][key]));
 
   function format(t) {
     const tenths = Math.round(t * 10);
@@ -93,7 +102,7 @@
   // A rally at a suggestion, with the given times if any. It gives way to the
   // rallies around it, which the user has set.
   function rallyAt({ start_s, end_s }, list, times = {}) {
-    const rally = { start_s, end_s, ...times };
+    const rally = { start_s, end_s, ending: null, ...times };
     const middle = (start_s + end_s) / 2;
     for (const other of list) {
       if (overlap(other, rally) <= 0) continue;
@@ -125,6 +134,35 @@
     drawConfirmAll();
     $("at-least").blur(); // Back to the keys of the page.
   });
+
+  // ---- How rallies ended
+
+  function askAfter(time) {
+    const open = rallies.filter((r) => !r.ending);
+    if (!open.length) return say("Every rally has an answer");
+    const next = open.find((r) => r.start_s > time) ?? open[0];
+    select(rallies.indexOf(next));
+    video.currentTime = Math.max(next.end_s - SHOWN_ENDING, next.start_s);
+    setSpeed(1);
+    stopAt = Math.min(next.end_s + AROUND, video.duration || Infinity);
+    video.play();
+  }
+
+  function answer(ending) {
+    if (picked) {
+      const { start_s } = picked;
+      confirmPicked({ ending });
+      if (!picked && unanswered().length) pickAfter(start_s);
+      return;
+    }
+    if (selected === null) return say("Select a rally in the list first");
+    const { start_s } = rallies[selected];
+    needSelection((_, rally) => {
+      rally.ending = ending;
+      return rally;
+    });
+    if (ending) askAfter(start_s);
+  }
 
   function pick(suggestion) {
     picked = suggestion;
@@ -260,7 +298,7 @@
     },
     end() {
       if (open === null) return say("Press S where the rally starts first");
-      const rally = { start_s: open, end_s: now() };
+      const rally = { start_s: open, end_s: now(), ending: null };
       edit((list) => {
         list.push(rally);
         return rally;
@@ -271,8 +309,9 @@
       edit((list) => {
         const rally = list.find((r) => t > r.start_s && t < r.end_s);
         if (!rally) return "There is no rally here to split";
-        const second = { start_s: t, end_s: rally.end_s };
+        const second = { start_s: t, end_s: rally.end_s, ending: rally.ending };
         rally.end_s = t;
+        rally.ending = null;
         list.push(second);
         return second;
       });
@@ -298,6 +337,7 @@
         const next = list[selected + 1];
         if (!next) return "There is no rally after this one";
         rally.end_s = next.end_s;
+        rally.ending = next.ending;
         list.splice(selected + 1, 1);
         return rally;
       });
@@ -392,6 +432,9 @@
       video.play();
     },
   };
+
+  for (const ending of Object.keys(ENDINGS)) actions[`end-${ending}`] = () => answer(ending);
+  actions["end-none"] = () => answer(null);
 
   // ---- Saving
 
@@ -519,7 +562,7 @@
       : "";
     const rows = rallies.map((r, i) => [
       r.start_s,
-      row([i + 1, times(r), `${(r.end_s - r.start_s).toFixed(1)}s`], "", i === selected, () =>
+      row([i + 1, times(r), `${(r.end_s - r.start_s).toFixed(1)}s`, ENDINGS[r.ending] ?? ""], "", i === selected, () =>
         select(i),
       ),
     ]);
@@ -594,6 +637,14 @@
     y: actions.confirm,
     n: actions.reject,
     j: actions.next,
+    t: () => askAfter(selected === null ? now() : rallies[selected].start_s),
+    0: actions["end-none"],
+    1: actions["end-winner"],
+    2: actions["end-their_mistake"],
+    3: actions["end-their_winner"],
+    4: actions["end-net"],
+    5: actions["end-out"],
+    6: actions["end-let"],
     enter: actions.replay,
     arrowup: () => changeSpeed(1),
     arrowdown: () => changeSpeed(-1),

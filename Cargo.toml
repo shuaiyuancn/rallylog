@@ -10,6 +10,7 @@ edition = "2024"
 rallylog-core = { path = "crates/rallylog-core" }
 rallylog-detect = { path = "crates/rallylog-detect" }
 rallylog-media = { path = "crates/rallylog-media" }
+rallylog-score = { path = "crates/rallylog-score" }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive"] }
 tempfile = "3.27.0"

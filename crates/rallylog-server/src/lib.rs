@@ -1,6 +1,7 @@
 mod export;
 pub mod ingest;
 mod movement;
+mod points;
 mod review;
 mod suggest;
 mod summary;
