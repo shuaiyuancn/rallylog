@@ -6,11 +6,13 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use axum::Json;
 use axum::extract::{Path as UrlPath, Request, State};
 use axum::http::{HeaderValue, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use maud::{Html as MaudHtml, html};
 use rallylog_core::{Game, GameId, Job, JobKind, JobStatus, Rally, StoreError};
+use serde::Serialize;
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
 use zip::write::SimpleFileOptions;
@@ -88,6 +90,12 @@ impl Export {
                         }
                         @if self.outdated && self.rallies > 0 {
                             p { "The rallies have changed since these files were made." }
+                        }
+                    }
+                    @if self.rallies > 0 {
+                        p {
+                            a href=(format!("{url}/times.json")) { "Rally times" }
+                            " to drop on the session splitter, which cuts the rallies out of the original recordings"
                         }
                     }
                     @if self.rallies == 0 {
@@ -170,6 +178,63 @@ pub(crate) async fn download(
         .headers_mut()
         .insert(header::CONTENT_DISPOSITION, attachment(&name));
     Ok(response)
+}
+
+/// The confirmed rallies, in the form that the session splitter reads.
+#[derive(Serialize)]
+struct RallyTimes {
+    format: &'static str,
+    version: u32,
+    title: String,
+    /// The parts of the recordings that the video was made of, as the splitter
+    /// wrote them.
+    source: Option<String>,
+    /// In seconds of the uploaded video.
+    rallies: Vec<RallyTime>,
+}
+
+#[derive(Serialize)]
+struct RallyTime {
+    start_s: f64,
+    end_s: f64,
+}
+
+pub(crate) async fn rally_times(
+    State(state): State<AppState>,
+    UrlPath(id): UrlPath<i64>,
+) -> Result<Response, AppError> {
+    let times = tokio::task::spawn_blocking(move || {
+        let (game, rallies) = {
+            let guard = state.store.lock().expect("store lock poisoned");
+            let game = guard
+                .get_game(GameId(id))?
+                .ok_or_else(|| AppError::NotFound(format!("Game {id} not found.")))?;
+            let rallies = guard.list_rallies(game.id)?;
+            (game, rallies)
+        };
+        let source = game.proxy_path.as_ref().and_then(|proxy| {
+            rallylog_media::probe(Path::new(proxy))
+                .inspect_err(|err| tracing::warn!(id, %err, "cannot read the video's tags"))
+                .ok()?
+                .comment
+        });
+        Ok::<_, AppError>(RallyTimes {
+            format: "rallylog-rallies",
+            version: 1,
+            title: game.title,
+            source,
+            rallies: rallies
+                .iter()
+                .map(|r| RallyTime {
+                    start_s: r.start_s,
+                    end_s: r.end_s,
+                })
+                .collect(),
+        })
+    })
+    .await??;
+    let name = attachment(&format!("{} rally times.json", times.title));
+    Ok(([(header::CONTENT_DISPOSITION, name)], Json(times)).into_response())
 }
 
 /// Makes the browser save the file under this name.

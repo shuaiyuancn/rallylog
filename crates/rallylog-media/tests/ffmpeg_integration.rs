@@ -116,3 +116,30 @@ fn cuts_parts_out_of_a_video() {
     cut(&input, &ranges[2..], &joined, &one).expect("cut one");
     assert_eq!(std::fs::read_dir(&one).expect("list").count(), 1);
 }
+
+#[test]
+fn a_proxy_keeps_the_comment_and_cut_parts_do_not() {
+    if !tool_available("ffmpeg") || !tool_available("ffprobe") {
+        eprintln!("skipping ffmpeg integration test: ffmpeg/ffprobe not found in PATH");
+        return;
+    }
+    let dir = tempdir().expect("create tempdir");
+    let input = dir.path().join("input.mp4");
+    let status = Command::new("ffmpeg")
+        .args(["-nostdin", "-loglevel", "error", "-f", "lavfi", "-i"])
+        .arg("testsrc=duration=2:size=320x180:rate=30")
+        .args(["-metadata", "comment=DJI_1.mp4 1.000-3.000"])
+        .arg(&input)
+        .status()
+        .expect("spawn ffmpeg to generate fixture");
+    assert!(status.success(), "fixture generation failed");
+
+    let output = dir.path().join("output.mp4");
+    make_proxy(&input, &output, &ProxyOptions::default()).expect("make proxy");
+    let comment = |path: &Path| probe(path).expect("probe").comment;
+    assert_eq!(comment(&output).as_deref(), Some("DJI_1.mp4 1.000-3.000"));
+
+    cut(&input, &[(0.5, 1.0)], &output, dir.path()).expect("cut");
+    assert_eq!(comment(&output), None);
+    assert_eq!(comment(&dir.path().join("001.mp4")), None);
+}
