@@ -8,7 +8,7 @@ use tokio::sync::watch;
 use tracing::{error, info, warn};
 
 use crate::AppState;
-use crate::{export, movement};
+use crate::{export, label, movement};
 
 /// How many earlier camera positions a new game is compared with.
 const MAX_VIEWS: usize = 5;
@@ -74,6 +74,7 @@ pub async fn run_worker_once(state: &AppState) -> Result<bool, WorkerError> {
         JobKind::Export => {
             export::make(&worker, &game).map(|()| Box::new(|_: &Store| Ok(())) as Save)
         }
+        JobKind::Label => label::run(&worker, &game).map(|()| Box::new(|_: &Store| Ok(())) as Save),
     })
     .await?;
 

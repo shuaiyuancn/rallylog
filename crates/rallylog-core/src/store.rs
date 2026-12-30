@@ -4,8 +4,8 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use thiserror::Error;
 
 use crate::model::{
-    CandidateId, Ending, Game, GameId, Job, JobId, JobKind, JobStatus, NewRally, NewRallyCandidate,
-    Outcome, Rally, RallyCandidate, RallyId, ServeCourt, Side,
+    CandidateId, Ending, EndingGuess, Game, GameId, Job, JobId, JobKind, JobStatus, NewRally,
+    NewRallyCandidate, Outcome, Rally, RallyCandidate, RallyId, ServeCourt, Side,
 };
 
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -16,6 +16,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (5, include_str!("../migrations/0005_tracks.sql")),
     (6, include_str!("../migrations/0006_export_jobs.sql")),
     (7, include_str!("../migrations/0007_endings.sql")),
+    (8, include_str!("../migrations/0008_ending_guesses.sql")),
 ];
 
 #[derive(Debug, Error)]
@@ -483,6 +484,55 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn save_ending_guess(
+        &self,
+        game_id: GameId,
+        guess: &EndingGuess,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO ending_guesses (game_id, end_s, ending, confidence, reason)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                game_id.0,
+                guess.end_s,
+                guess.ending.as_str(),
+                guess.confidence,
+                guess.reason,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_ending_guesses(&self, game_id: GameId) -> Result<Vec<EndingGuess>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT end_s, ending, confidence, reason FROM ending_guesses
+             WHERE game_id = ?1 ORDER BY end_s",
+        )?;
+        let rows = stmt.query_map(params![game_id.0], |row| {
+            Ok((
+                row.get(0)?,
+                row.get::<_, String>(1)?,
+                row.get(2)?,
+                row.get(3)?,
+            ))
+        })?;
+        let mut guesses = Vec::new();
+        for row in rows {
+            let (end_s, ending, confidence, reason) = row?;
+            let ending = Ending::parse(&ending).ok_or(StoreError::InvalidValue {
+                column: "ending_guesses.ending",
+                value: ending,
+            })?;
+            guesses.push(EndingGuess {
+                end_s,
+                ending,
+                confidence,
+                reason,
+            });
+        }
+        Ok(guesses)
     }
 
     /// Where the player was all through a game, as JSON.

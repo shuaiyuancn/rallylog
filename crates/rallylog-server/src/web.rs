@@ -16,7 +16,8 @@ use tokio::io::AsyncWriteExt;
 use tracing::error;
 
 use crate::export::Export;
-use crate::{AppState, export, review, suggest, summary};
+use crate::label::Labels;
+use crate::{AppState, export, label, review, suggest, summary};
 
 const UPLOAD_STYLE: MaudHtml =
     MaudHtml::from_already_escaped_const(include_str!("../assets/upload.css"));
@@ -46,6 +47,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/games/{id}/suggestions", get(suggest::list))
         .route("/games/{id}/suggestions/{suggestion}", put(suggest::answer))
         .route("/games/{id}/export", post(export::start))
+        .route("/games/{id}/labels", post(label::start).get(label::list))
         .route("/games/{id}/export/times.json", get(export::rally_times))
         .route("/games/{id}/export/{name}", get(export::download))
         .route("/healthz", get(healthz))
@@ -355,30 +357,35 @@ async fn stream_video_field(
     }
 }
 
+/// What the page of a game shows.
+type GamePage = (Game, Vec<Job>, Export, Option<Labels>);
+
 async fn show_game(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<i64>,
 ) -> Result<Html<String>, AppError> {
-    let found = tokio::task::spawn_blocking(
-        move || -> Result<Option<(Game, Vec<Job>, Export)>, StoreError> {
-            let guard = state.store.lock().expect("store lock poisoned");
-            let Some(game) = guard.get_game(GameId(id))? else {
-                return Ok(None);
-            };
-            let jobs = guard.list_jobs(game.id)?;
-            let rallies = guard.list_rallies(game.id)?;
-            drop(guard);
-            let export = Export::load(&state, game.id, &rallies, &jobs);
-            Ok(Some((game, jobs, export)))
-        },
-    )
+    let found = tokio::task::spawn_blocking(move || -> Result<Option<GamePage>, StoreError> {
+        let guard = state.store.lock().expect("store lock poisoned");
+        let Some(game) = guard.get_game(GameId(id))? else {
+            return Ok(None);
+        };
+        let jobs = guard.list_jobs(game.id)?;
+        let rallies = guard.list_rallies(game.id)?;
+        let guesses = guard.list_ending_guesses(game.id)?;
+        drop(guard);
+        let labels = Labels::load(&state, &rallies, &guesses, &jobs);
+        let export = Export::load(&state, game.id, &rallies, &jobs);
+        Ok(Some((game, jobs, export, labels)))
+    })
     .await??;
 
-    let Some((game, jobs, export)) = found else {
+    let Some((game, jobs, export, labels)) = found else {
         return Err(AppError::NotFound(format!("Game {id} not found.")));
     };
 
-    Ok(Html(render_game(&game, &jobs, &export).into_string()))
+    Ok(Html(
+        render_game(&game, &jobs, &export, labels.as_ref()).into_string(),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -565,7 +572,7 @@ fn render_index(games: &[GameSummary]) -> MaudHtml {
     )
 }
 
-fn render_game(game: &Game, jobs: &[Job], export: &Export) -> MaudHtml {
+fn render_game(game: &Game, jobs: &[Job], export: &Export, labels: Option<&Labels>) -> MaudHtml {
     layout(
         &game.title,
         &html! {
@@ -578,6 +585,7 @@ fn render_game(game: &Game, jobs: &[Job], export: &Export) -> MaudHtml {
                     a href=(format!("/games/{}/summary", game.id.0)) { "Summary" }
                 }
                 (export.render(game))
+                @if let Some(labels) = labels { (labels.render(game.id)) }
             }
             form method="post" action=(format!("/games/{}/title", game.id.0)) {
                 label {

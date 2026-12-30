@@ -486,6 +486,29 @@ pub fn split_args(joined: &Path, ranges: &[(f64, f64)], fps: f64, pattern: &Path
     args
 }
 
+/// Build the `ffmpeg` argument list for copying one part of `input`, small and
+/// silent.
+#[must_use]
+pub fn clip_args(input: &Path, start_s: f64, end_s: f64, output: &Path) -> Vec<OsString> {
+    let mut args: Vec<OsString> = ["-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
+        .map(OsString::from)
+        .into();
+    let length = (end_s - start_s).to_string();
+    args.extend(["-ss", &start_s.to_string(), "-t", &length, "-i"].map(OsString::from));
+    args.push(input.as_os_str().to_os_string());
+    args.extend(["-map_metadata", "-1", "-an", "-c:v", "libx264"].map(OsString::from));
+    args.extend(["-preset", "veryfast", "-crf", "24", "-pix_fmt", "yuv420p"].map(OsString::from));
+    args.extend(["-movflags", "+faststart"].map(OsString::from));
+    args.push(output.as_os_str().to_os_string());
+    args
+}
+
+/// Copy one part of `input` to `output`. It ends early if the video does.
+pub fn clip(input: &Path, start_s: f64, end_s: f64, output: &Path) -> Result<(), MediaError> {
+    run_tool(FFMPEG, &clip_args(input, start_s, end_s, output))?;
+    Ok(())
+}
+
 /// Cut parts of `input`, given as start and end in seconds, out of it: all of
 /// them joined in `output`, and each on its own as `001.mp4`, `002.mp4` and so
 /// on in the directory `parts`. The parts have to be in order and apart.

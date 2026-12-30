@@ -11,10 +11,11 @@ use std::sync::Arc;
 use axum::extract::{Path, RawQuery, State};
 use axum::response::Html;
 use maud::{Html as MaudHtml, html};
-use rallylog_core::{Ending, Game, GameId, Store, StoreError};
+use rallylog_core::{Ending, Game, GameId, Outcome, Store, StoreError};
 use tracing::warn;
 
 use crate::AppState;
+use crate::label::guess_at;
 use crate::movement::{self, Movement, Track};
 use crate::points::{self, Points};
 use crate::web::{AppError, layout};
@@ -45,6 +46,8 @@ pub(crate) struct Rally {
     pub suggested: bool,
     /// How it ended, if the user said so.
     pub ending: Option<Ending>,
+    /// How a hosted model thinks it ended, if the user did not say.
+    pub guess: Option<Ending>,
 }
 
 impl Rally {
@@ -55,6 +58,7 @@ impl Rally {
 
 /// The rallies of a game in order, with the suggestions still to be checked.
 pub(crate) fn rallies(store: &Store, id: GameId) -> Result<Vec<Rally>, StoreError> {
+    let guesses = store.list_ending_guesses(id)?;
     let marked: Vec<Rally> = store
         .list_rallies(id)?
         .iter()
@@ -63,6 +67,10 @@ pub(crate) fn rallies(store: &Store, id: GameId) -> Result<Vec<Rally>, StoreErro
             end_s: r.end_s,
             suggested: false,
             ending: r.ending,
+            guess: match r.ending {
+                Some(_) => None,
+                None => guess_at(&guesses, r.end_s).map(|g| g.ending),
+            },
         })
         .collect();
     let suggested: Vec<Rally> = store
@@ -74,6 +82,7 @@ pub(crate) fn rallies(store: &Store, id: GameId) -> Result<Vec<Rally>, StoreErro
             end_s: c.end_s,
             suggested: true,
             ending: None,
+            guess: None,
         })
         .collect();
     Ok(combine(marked, &suggested))
@@ -181,7 +190,7 @@ impl Halves {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-struct Stats {
+pub(crate) struct Stats {
     lengths: Vec<f64>,
     /// How many of the rallies are suggestions nobody has checked.
     unchecked: usize,
@@ -203,7 +212,7 @@ struct Stats {
 
 impl Stats {
     /// `None` when nothing is marked.
-    fn new(rallies: &[Rally], track: Option<&Track>) -> Option<Self> {
+    pub(crate) fn new(rallies: &[Rally], track: Option<&Track>) -> Option<Self> {
         let lengths: Vec<f64> = rallies.iter().map(Rally::length).collect();
         let rests: Vec<f64> = rallies
             .windows(2)
@@ -237,6 +246,11 @@ impl Stats {
 
     fn median_return_s(&self) -> Option<f64> {
         median(&self.movement.as_ref()?.returns_s)
+    }
+
+    /// Who won a rally, if that is certain enough to build on.
+    pub(crate) fn sure_outcome(&self, i: usize) -> Option<Outcome> {
+        self.points.as_ref()?.sure_outcome(i)
     }
 
     fn won_percent(&self) -> Option<f64> {
@@ -408,7 +422,7 @@ fn session_sentences(stats: &Stats) -> Vec<String> {
 }
 
 /// The track of a game, if it was searched since tracks are kept.
-fn track(store: &Store, id: GameId) -> Result<Option<Track>, StoreError> {
+pub(crate) fn track(store: &Store, id: GameId) -> Result<Option<Track>, StoreError> {
     let json = store.get_track(id)?;
     Ok(json.and_then(|json| {
         movement::parse(&json)
@@ -895,6 +909,7 @@ mod tests {
                     end_s: start_s + length,
                     suggested: false,
                     ending: None,
+                    guess: None,
                 }
             })
             .collect()
@@ -978,6 +993,7 @@ mod tests {
             end_s,
             suggested,
             ending: None,
+            guess: None,
         };
         let marked = vec![rally(10.0, 20.0, false), rally(40.0, 50.0, false)];
         let suggested = [
