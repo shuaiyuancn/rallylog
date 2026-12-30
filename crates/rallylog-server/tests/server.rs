@@ -717,6 +717,7 @@ async fn confirmed_rallies_are_exported() {
         .args(["-nostdin", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
         .arg("testsrc=duration=6:size=160x90:rate=30")
         .args(["-pix_fmt", "yuv420p"])
+        .args(["-metadata", "comment=DJI_1.mp4 4.000-10.000"])
         .arg(video)
         .status();
     if !made.is_ok_and(|status| status.success()) {
@@ -743,11 +744,21 @@ async fn confirmed_rallies_are_exported() {
     let holds = |name: &str| zip.windows(name.len()).any(|part| part == name.as_bytes());
     assert!(holds("Rally 001 at 0m01s.mp4") && holds("Rally 002 at 0m03s.mp4"));
 
+    let (status, times) = text_at(&app, "/games/1/export/times.json").await;
+    assert_eq!(status, StatusCode::OK);
+    let times: serde_json::Value = serde_json::from_str(&times).expect("json");
+    let expected = serde_json::json!({
+        "format": "rallylog-rallies",
+        "version": 1,
+        "title": "Marked",
+        "source": "DJI_1.mp4 4.000-10.000",
+        "rallies": [{"start_s": 1.0, "end_s": 2.0}, {"start_s": 3.0, "end_s": 5.0}],
+    });
+    assert_eq!(times, expected);
+
     // Other marks make the files outdated, but they can still be downloaded.
     let fewer = r#"[{"start_s":1.0,"end_s":2.0}]"#;
     assert_eq!(save(&app, marks, fewer).await, StatusCode::NO_CONTENT);
     let page = text_at(&app, "/games/1").await.1;
     assert!(page.contains("have changed") && page.contains("Make files of"));
-    let private = text_at(&app, "/games/1/export/times.json").await;
-    assert_eq!(private.0, StatusCode::NOT_FOUND);
 }

@@ -46,6 +46,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/games/{id}/suggestions", get(suggest::list))
         .route("/games/{id}/suggestions/{suggestion}", put(suggest::answer))
         .route("/games/{id}/export", post(export::start))
+        .route("/games/{id}/export/times.json", get(export::rally_times))
         .route("/games/{id}/export/{name}", get(export::download))
         .route("/healthz", get(healthz))
         .with_state(state)

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{ErrorKind, Read};
 use std::path::Path;
@@ -38,6 +39,9 @@ pub struct MediaInfo {
     /// The file already is what `make_proxy` would write, so it can be analysed
     /// and played in a browser without re-encoding.
     pub is_proxy: bool,
+    /// The comment tag. The session splitter writes there which parts of which
+    /// recordings the video was made of. A proxy keeps it.
+    pub comment: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -179,6 +183,8 @@ struct FfprobeStream {
 struct FfprobeFormat {
     format_name: Option<String>,
     duration: Option<String>,
+    #[serde(default)]
+    tags: HashMap<String, String>,
 }
 
 fn parse_frame_rate(raw: &str) -> Option<f64> {
@@ -251,12 +257,17 @@ pub fn parse_probe_json(json: &str) -> Result<MediaInfo, MediaError> {
         && height <= PROXY_HEIGHT
         && fps <= f64::from(PROXY_FPS) + 0.1;
 
+    let comment = parsed
+        .format
+        .and_then(|mut format| format.tags.remove("comment"));
+
     Ok(MediaInfo {
         duration_s,
         width,
         height,
         fps,
         is_proxy,
+        comment,
     })
 }
 
@@ -425,6 +436,8 @@ pub fn join_args(input: &Path, ranges: &[(f64, f64)], fps: f64, output: &Path) -
         .map(OsString::from)
         .into();
     args.push(input.as_os_str().to_os_string());
+    // The comment tag is about the whole game, so it would be wrong here.
+    args.extend(["-map_metadata", "-1"].map(OsString::from));
     args.extend(["-an", "-vf", &filter, "-r", &fps.to_string()].map(OsString::from));
     args.extend(["-c:v", "libx264", "-preset", "veryfast", "-crf", "20"].map(OsString::from));
     let keyframes = format!("expr:{}", starts.join("+"));
