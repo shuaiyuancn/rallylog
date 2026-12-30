@@ -8,14 +8,14 @@ use axum::extract::multipart::Field;
 use axum::extract::{DefaultBodyLimit, Form, Multipart, Path as AxumPath, State};
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Redirect, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use maud::{DOCTYPE, Html as MaudHtml, html};
 use rallylog_core::{Game, GameId, Job, JobKind, JobStatus, StoreError};
 use serde::Deserialize;
 use tokio::io::AsyncWriteExt;
 use tracing::error;
 
-use crate::{AppState, review, summary};
+use crate::{AppState, review, suggest, summary};
 
 const UPLOAD_STYLE: MaudHtml =
     MaudHtml::from_already_escaped_const(include_str!("../assets/upload.css"));
@@ -41,6 +41,9 @@ pub fn build_router(state: AppState) -> Router {
             "/games/{id}/rallies",
             get(review::list_rallies).put(review::save_rallies),
         )
+        .route("/games/{id}/court", put(suggest::save_court))
+        .route("/games/{id}/suggestions", get(suggest::list))
+        .route("/games/{id}/suggestions/{suggestion}", put(suggest::answer))
         .route("/healthz", get(healthz))
         .with_state(state)
 }
@@ -97,7 +100,7 @@ async fn healthz() -> impl IntoResponse {
 
 struct GameSummary {
     game: Game,
-    status: Option<JobStatus>,
+    last_job: Option<(JobKind, JobStatus)>,
     rallies: usize,
 }
 
@@ -112,7 +115,7 @@ async fn index(State(state): State<AppState>) -> Result<Html<String>, AppError> 
             let rallies = guard.list_rallies(game.id)?.len();
             out.push(GameSummary {
                 game,
-                status: jobs.last().map(|j| j.status),
+                last_job: jobs.last().map(|j| (j.kind, j.status)),
                 rallies,
             });
         }
@@ -436,11 +439,27 @@ pub(crate) fn layout(title: &str, body: &MaudHtml) -> MaudHtml {
     }
 }
 
+/// The video itself is ready while rallies are being searched for, so that
+/// search is named.
+fn status_text(last_job: Option<(JobKind, JobStatus)>) -> String {
+    match last_job {
+        None => "none".to_owned(),
+        Some((JobKind::Detect, JobStatus::Queued | JobStatus::Running)) => {
+            "finding rallies".to_owned()
+        }
+        Some((JobKind::Detect, JobStatus::Failed)) => "done, rally search failed".to_owned(),
+        Some((_, status)) => status.as_str().to_owned(),
+    }
+}
+
 fn render_index(games: &[GameSummary]) -> MaudHtml {
     // The page asks for this list again until no job is left.
-    let busy = games
-        .iter()
-        .any(|g| matches!(g.status, Some(JobStatus::Queued | JobStatus::Running)));
+    let busy = games.iter().any(|g| {
+        matches!(
+            g.last_job,
+            Some((_, JobStatus::Queued | JobStatus::Running))
+        )
+    });
     layout(
         "Games",
         &html! {
@@ -477,7 +496,7 @@ fn render_index(games: &[GameSummary]) -> MaudHtml {
                                     td {
                                         a href=(url) data-title=(entry.game.title) { (entry.game.title) }
                                     }
-                                    td { (entry.status.map_or("none", JobStatus::as_str)) }
+                                    td { (status_text(entry.last_job)) }
                                     td {
                                         @if let Some(dur) = entry.game.duration_s {
                                             (format!("{dur:.1}s"))

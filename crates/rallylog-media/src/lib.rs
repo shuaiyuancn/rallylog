@@ -1,7 +1,7 @@
 use std::ffi::OsString;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -312,6 +312,84 @@ pub fn make_proxy(input: &Path, output: &Path, opts: &ProxyOptions) -> Result<()
             run_tool(FFMPEG, &proxy_args(input, output, opts, false))?;
             Ok(())
         }
+    }
+}
+
+/// Which frames `gray_frames` reads, and how large it makes them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GrayOptions {
+    pub width: usize,
+    pub height: usize,
+    pub fps: f64,
+    /// Decode keyframes only. Much faster, for when a rough sample is enough.
+    pub keyframes_only: bool,
+}
+
+/// Build the `ffmpeg` argument list for writing raw 8-bit gray frames to stdout.
+#[must_use]
+pub fn gray_args(input: &Path, opts: &GrayOptions) -> Vec<OsString> {
+    let mut args: Vec<OsString> = ["-nostdin", "-hide_banner", "-loglevel", "error"]
+        .map(OsString::from)
+        .into();
+    if opts.keyframes_only {
+        args.extend(["-skip_frame", "nokey"].map(OsString::from));
+    }
+    args.extend([OsString::from("-i"), input.as_os_str().to_os_string()]);
+    let filter = format!(
+        "fps={},scale={}:{}:flags=area,format=gray",
+        opts.fps, opts.width, opts.height
+    );
+    args.extend(["-an", "-vf", &filter, "-f", "rawvideo", "-"].map(OsString::from));
+    args
+}
+
+/// Decode `input` and hand every gray frame to `each`, one at a time.
+pub fn gray_frames(
+    input: &Path,
+    opts: &GrayOptions,
+    mut each: impl FnMut(&[u8]),
+) -> Result<(), MediaError> {
+    let mut child = Command::new(FFMPEG)
+        .args(gray_args(input, opts))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| {
+            if err.kind() == ErrorKind::NotFound {
+                MediaError::ToolMissing { tool: FFMPEG }
+            } else {
+                MediaError::Io(err)
+            }
+        })?;
+    let mut stdout = child.stdout.take().expect("stdout is piped");
+    let mut stderr = child.stderr.take().expect("stderr is piped");
+    // Drained on its own thread, so that a full pipe cannot stall ffmpeg.
+    let messages = std::thread::spawn(move || {
+        let mut text = Vec::new();
+        let _ = stderr.read_to_end(&mut text);
+        String::from_utf8_lossy(&text).trim().to_owned()
+    });
+
+    let mut frame = vec![0; opts.width * opts.height];
+    let read = loop {
+        match stdout.read_exact(&mut frame) {
+            Ok(()) => each(&frame),
+            Err(err) if err.kind() == ErrorKind::UnexpectedEof => break Ok(()),
+            Err(err) => break Err(err),
+        }
+    };
+    drop(stdout);
+    let status = child.wait()?;
+    let stderr = messages.join().unwrap_or_default();
+    read?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(MediaError::CommandFailed {
+            tool: FFMPEG,
+            code: status.code(),
+            stderr,
+        })
     }
 }
 

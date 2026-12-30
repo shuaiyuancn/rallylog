@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use rallylog_detect::{Court, Suggestion};
 use rallylog_media::{Hwaccel, ProxyOptions};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -46,5 +47,19 @@ impl Ingest for MediaIngest {
             proxy_path,
             duration_s: info.duration_s,
         })
+    }
+}
+
+/// Finds rallies in a proxy.
+pub trait Detect: Send + Sync {
+    fn detect(&self, proxy: &Path, court: &Court) -> Result<Vec<Suggestion>, String>;
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct LocalDetect;
+
+impl Detect for LocalDetect {
+    fn detect(&self, proxy: &Path, court: &Court) -> Result<Vec<Suggestion>, String> {
+        rallylog_detect::detect(proxy, court).map_err(|e| e.to_string())
     }
 }

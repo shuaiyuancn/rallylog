@@ -1,5 +1,6 @@
 pub mod ingest;
 mod review;
+mod suggest;
 mod summary;
 pub mod web;
 pub mod worker;
@@ -13,7 +14,7 @@ use rallylog_core::Store;
 use rallylog_media::Hwaccel;
 use thiserror::Error;
 
-pub use ingest::{Ingest, IngestOutput, MediaIngest};
+pub use ingest::{Detect, Ingest, IngestOutput, LocalDetect, MediaIngest};
 pub use web::build_router;
 pub use worker::{WorkerError, run_worker, run_worker_once};
 
@@ -86,6 +87,7 @@ pub struct AppState {
     pub store: Arc<Mutex<Store>>,
     pub data_dir: PathBuf,
     pub ingest: Arc<dyn Ingest>,
+    pub detect: Arc<dyn Detect>,
 }
 
 impl AppState {
@@ -95,6 +97,13 @@ impl AppState {
             store: Arc::new(Mutex::new(store)),
             data_dir,
             ingest,
+            detect: Arc::new(LocalDetect),
         }
+    }
+
+    /// Finds rallies with `detect` instead of the real detector.
+    #[must_use]
+    pub fn with_detect(self, detect: Arc<dyn Detect>) -> Self {
+        Self { detect, ..self }
     }
 }

@@ -12,6 +12,9 @@ pub struct RallyId(pub i64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct PlayerId(pub i64);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CandidateId(pub i64);
+
 /// Court side relative to the fixed camera behind the tracked player's baseline.
 /// `Near` is the tracked player's half.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -109,6 +112,7 @@ pub struct Game {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum JobKind {
     Ingest,
+    Detect,
 }
 
 impl JobKind {
@@ -116,6 +120,7 @@ impl JobKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Ingest => "ingest",
+            Self::Detect => "detect",
         }
     }
 
@@ -123,6 +128,7 @@ impl JobKind {
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "ingest" => Some(Self::Ingest),
+            "detect" => Some(Self::Detect),
             _ => None,
         }
     }
@@ -190,6 +196,24 @@ pub struct NewRally {
     pub server: Option<Side>,
     pub serve_court: Option<ServeCourt>,
     pub outcome: Option<Outcome>,
+}
+
+/// A suggested rally. The user confirms it by storing a [`Rally`] that covers it.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RallyCandidate {
+    pub id: CandidateId,
+    pub start_s: f64,
+    pub end_s: f64,
+    /// Chance that this is exactly one rally, with both ends within a second.
+    pub probability: f64,
+    pub rejected: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct NewRallyCandidate {
+    pub start_s: f64,
+    pub end_s: f64,
+    pub probability: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
