@@ -30,7 +30,7 @@
     );
     for (const file of sorted) {
       const row = element("li", "");
-      const item = { file, row, state: element("span", "state") };
+      const item = { file, find: $("find").checked, row, state: element("span", "state") };
       row.append(element("span", "name", `${file.name} (${size(file.size)})`), item.state);
       $("uploads").append(row);
 
@@ -96,6 +96,7 @@
       next();
     });
     const form = new FormData();
+    if (item.find) form.append("find_rallies", "1");
     form.append("video", item.file);
     request.open("POST", "/games");
     request.send(form);

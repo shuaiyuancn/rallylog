@@ -2,6 +2,7 @@ pub mod ingest;
 mod review;
 mod suggest;
 mod summary;
+mod view;
 pub mod web;
 pub mod worker;
 

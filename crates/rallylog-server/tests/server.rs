@@ -445,12 +445,12 @@ async fn summaries_follow_the_marks() {
     assert!(
         page("/games/1/summary")
             .await
-            .contains("No rallies are marked yet")
+            .contains("There are no rallies yet")
     );
     assert!(
         page("/summary")
             .await
-            .contains("No session has marked rallies yet")
+            .contains("No session has rallies yet")
     );
 
     let marks = r#"[{"start_s":2,"end_s":8},{"start_s":20,"end_s":30.5}]"#;
@@ -458,9 +458,9 @@ async fn summaries_follow_the_marks() {
     let session = page("/games/1/summary").await;
     assert!(session.contains("/games/1/video#t=20.000,30.500"));
     assert!(session.contains("12.0 s"), "the rest");
-    assert!(session.contains("only partly marked"));
+    assert!(session.contains("some may be missing here"));
     assert!(page("/summary").await.contains("Marked"));
-    assert!(page("/").await.contains("2 (summary)"));
+    assert!(page("/").await.contains(" of 2"));
 
     let missing = app
         .oneshot(get_request("/games/9/summary"))
@@ -483,6 +483,16 @@ impl Detect for FakeDetect {
             end_s: 8.5,
             probability: 0.75,
         }])
+    }
+
+    /// The camera stood in the same place if the videos start with the same byte.
+    fn same_view(&self, a: &Path, b: &Path) -> Result<bool, String> {
+        let first = |proxy: &Path| {
+            std::fs::read(proxy.with_file_name("original.mp4"))
+                .map(|bytes| bytes[0])
+                .map_err(|e| e.to_string())
+        };
+        Ok(first(a)? == first(b)?)
     }
 }
 
@@ -572,4 +582,76 @@ async fn marking_the_court_leads_to_suggestions() {
             .await
             .contains("done, rally search failed")
     );
+}
+
+#[tokio::test]
+async fn rallies_are_found_without_asking() {
+    let (_dir, state) = test_state(Arc::new(FakeIngest::succeeding(60.0)));
+    let state = state.with_detect(Arc::new(FakeDetect));
+    let app = build_router(state.clone());
+    let work = async || while run_worker_once(&state).await.expect("run worker once") {};
+    let upload = async |title: &str, video: &str, find: bool| {
+        let part = "--b\r\nContent-Disposition: form-data; name=";
+        let find = if find {
+            format!("{part}\"find_rallies\"\r\n\r\n1\r\n")
+        } else {
+            String::new()
+        };
+        let body = format!(
+            "{part}\"title\"\r\n\r\n{title}\r\n{find}\
+             {part}\"video\"; filename=\"game.mp4\"\r\n\r\n{video}\r\n--b--\r\n"
+        );
+        let request = Request::post("/games")
+            .header(header::CONTENT_TYPE, "multipart/form-data; boundary=b")
+            .body(Body::from(body))
+            .expect("request");
+        let resp = app.clone().oneshot(request).await.expect("upload");
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        work().await;
+    };
+    let found = async |game: i64| {
+        let list = suggestions(&app, game).await["candidates"].clone();
+        list.as_array().expect("array").len()
+    };
+    let page = async |uri: &str| {
+        let resp = app.clone().oneshot(get_request(uri)).await.expect("get");
+        response_text(resp).await
+    };
+
+    upload("First", "A1", true).await;
+    upload("By hand", "A2", false).await;
+    upload("Second", "A3", true).await;
+    upload("Elsewhere", "B1", true).await;
+    let asks = |index: &str| index.matches("mark the court corners").count();
+    assert_eq!(asks(&page("/").await), 3);
+    let search = &suggestions(&app, 1).await["search"];
+    assert_eq!(*search, serde_json::Value::Null);
+
+    // One set of corners serves every game filmed from the same place.
+    let court = serde_json::json!({
+        "near_left": [0.1, 0.95],
+        "near_right": [0.9, 0.95],
+        "net_right": [0.65, 0.7],
+        "net_left": [0.35, 0.7],
+    });
+    let status = put(&app, "/games/1/court", court.clone()).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    work().await;
+    assert_eq!([found(1).await, found(2).await], [1, 0]);
+    assert_eq!([found(3).await, found(4).await], [1, 0]);
+    assert_eq!(suggestions(&app, 3).await["court"], court);
+    let index = page("/").await;
+    assert_eq!(asks(&index), 1);
+    assert_eq!(index.matches("1 to check").count(), 2);
+
+    // Later uploads need nothing at all.
+    upload("Third", "A4", true).await;
+    assert_eq!(found(5).await, 1);
+
+    let summary = "/games/1/summary";
+    assert!(page(summary).await.contains("Provisional"));
+    let confirmed = r#"[{"start_s":3.0,"end_s":8.5}]"#;
+    assert_eq!(save(&app, "[]", confirmed).await, StatusCode::NO_CONTENT);
+    assert!(!page(summary).await.contains("Provisional"));
+    assert!(page("/summary").await.contains("/summary?game=1\""));
 }

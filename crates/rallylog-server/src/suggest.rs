@@ -60,7 +60,9 @@ pub(crate) async fn list(
         let search = store
             .list_jobs(id)?
             .into_iter()
-            .rfind(|job| job.kind == JobKind::Detect);
+            .rfind(|job| job.kind == JobKind::Detect)
+            // Without corners, a finished search has only looked for some.
+            .filter(|job| court.is_some() || job.status != JobStatus::Done);
         Ok(Json(Suggestions {
             search: search.as_ref().map(|job| job.status.as_str()),
             error: search

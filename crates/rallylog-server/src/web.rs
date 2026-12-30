@@ -101,7 +101,10 @@ async fn healthz() -> impl IntoResponse {
 struct GameSummary {
     game: Game,
     last_job: Option<(JobKind, JobStatus)>,
-    rallies: usize,
+    /// Rallies are to be found, but nobody has said where the court is.
+    needs_court: bool,
+    marked: usize,
+    unchecked: usize,
 }
 
 async fn index(State(state): State<AppState>) -> Result<Html<String>, AppError> {
@@ -112,11 +115,17 @@ async fn index(State(state): State<AppState>) -> Result<Html<String>, AppError> 
         let mut out = Vec::with_capacity(games.len());
         for game in games {
             let jobs = guard.list_jobs(game.id)?;
-            let rallies = guard.list_rallies(game.id)?.len();
+            let rallies = summary::rallies(&guard, game.id)?;
+            let unchecked = rallies.iter().filter(|r| r.suggested).count();
+            let needs_court = game.find_rallies
+                && game.proxy_path.is_some()
+                && guard.get_court(game.id)?.is_none();
             out.push(GameSummary {
                 game,
                 last_job: jobs.last().map(|j| (j.kind, j.status)),
-                rallies,
+                needs_court,
+                marked: rallies.len() - unchecked,
+                unchecked,
             });
         }
         Ok(out)
@@ -138,6 +147,7 @@ async fn upload_game(
     mut multipart: Multipart,
 ) -> Result<Redirect, AppError> {
     let mut title: Option<String> = None;
+    let mut find_rallies = false;
     let mut uploaded: Option<UploadedVideo> = None;
 
     let read_result: Result<(), AppError> = async {
@@ -154,6 +164,7 @@ async fn upload_game(
                         .map_err(|e| AppError::BadRequest(format!("invalid title field: {e}")))?;
                     title = Some(text);
                 }
+                Some("find_rallies") => find_rallies = true,
                 Some("video") => {
                     if let Some(prev) = uploaded.take() {
                         let _ = tokio::fs::remove_dir_all(&prev.tmp_dir).await;
@@ -191,13 +202,14 @@ async fn upload_game(
         .or_else(|| uploaded.file_stem.clone())
         .unwrap_or_else(|| "Untitled game".to_owned());
 
-    let game_id = finalize_upload(&state, final_title, uploaded).await?;
+    let game_id = finalize_upload(&state, final_title, find_rallies, uploaded).await?;
     Ok(Redirect::to(&format!("/games/{}", game_id.0)))
 }
 
 async fn finalize_upload(
     state: &AppState,
     title: String,
+    find_rallies: bool,
     uploaded: UploadedVideo,
 ) -> Result<GameId, AppError> {
     let store = Arc::clone(&state.store);
@@ -245,6 +257,9 @@ async fn finalize_upload(
     let finish_result = tokio::task::spawn_blocking(move || -> Result<(), StoreError> {
         let guard = store.lock().expect("store lock poisoned");
         guard.set_game_original_path(game_id, &final_original_str)?;
+        if find_rallies {
+            guard.set_find_rallies(game_id)?;
+        }
         guard.enqueue_job(game_id, JobKind::Ingest)?;
         Ok(())
     })
@@ -439,6 +454,13 @@ pub(crate) fn layout(title: &str, body: &MaudHtml) -> MaudHtml {
     }
 }
 
+fn is_busy(game: &GameSummary) -> bool {
+    matches!(
+        game.last_job,
+        Some((_, JobStatus::Queued | JobStatus::Running))
+    )
+}
+
 /// The video itself is ready while rallies are being searched for, so that
 /// search is named.
 fn status_text(last_job: Option<(JobKind, JobStatus)>) -> String {
@@ -454,12 +476,7 @@ fn status_text(last_job: Option<(JobKind, JobStatus)>) -> String {
 
 fn render_index(games: &[GameSummary]) -> MaudHtml {
     // The page asks for this list again until no job is left.
-    let busy = games.iter().any(|g| {
-        matches!(
-            g.last_job,
-            Some((_, JobStatus::Queued | JobStatus::Running))
-        )
-    });
+    let busy = games.iter().any(is_busy);
     layout(
         "Games",
         &html! {
@@ -469,6 +486,12 @@ fn render_index(games: &[GameSummary]) -> MaudHtml {
                 div #drop {
                     p { "Drop one or more videos here, one per game. They upload right away." }
                     label { "Or choose them: " input #files type="file" accept="video/*" multiple; }
+                    p {
+                        label {
+                            input #find type="checkbox" checked;
+                            " Find rallies automatically. Untick this for games you want to mark by hand first."
+                        }
+                    }
                 }
                 noscript { p { "Uploading needs JavaScript." } }
                 ul #uploads aria-live="polite" {}
@@ -485,7 +508,7 @@ fn render_index(games: &[GameSummary]) -> MaudHtml {
                                 th { "Title" }
                                 th { "Status" }
                                 th { "Duration" }
-                                th { "Marked rallies" }
+                                th { "Rallies" }
                                 th { "Created" }
                             }
                         }
@@ -496,7 +519,12 @@ fn render_index(games: &[GameSummary]) -> MaudHtml {
                                     td {
                                         a href=(url) data-title=(entry.game.title) { (entry.game.title) }
                                     }
-                                    td { (status_text(entry.last_job)) }
+                                    td {
+                                        (status_text(entry.last_job))
+                                        @if entry.needs_court && !is_busy(entry) {
+                                            ", " a href=(format!("{url}/review")) { "mark the court corners" }
+                                        }
+                                    }
                                     td {
                                         @if let Some(dur) = entry.game.duration_s {
                                             (format!("{dur:.1}s"))
@@ -505,8 +533,12 @@ fn render_index(games: &[GameSummary]) -> MaudHtml {
                                         }
                                     }
                                     td {
-                                        @if entry.rallies > 0 {
-                                            a href=(format!("{url}/summary")) { (entry.rallies) " (summary)" }
+                                        @if entry.marked + entry.unchecked > 0 {
+                                            a href=(format!("{url}/summary")) { "Summary" }
+                                            " of " (entry.marked + entry.unchecked)
+                                            @if entry.unchecked > 0 {
+                                                ", " a href=(format!("{url}/review")) { (entry.unchecked) " to check" }
+                                            }
                                         } @else {
                                             "0"
                                         }

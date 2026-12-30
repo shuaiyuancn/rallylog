@@ -31,10 +31,10 @@ hs runs Ubuntu 24.04 with 12 cores, 15 GB of RAM, AMD integrated graphics (Lucie
 ## Pipeline
 
 1. Upload and ingest. ffmpeg probes the file and writes a silent 720p/30 proxy, unless the upload already is one. All analysis runs on the proxy.
-2. Calibration. The user clicks the four corners of the near half once per video (two baseline corners and the two points where the sidelines meet the net), and the tool computes a homography from image to half-court coordinates.
+2. Calibration. The user marks the four corners of the near half once per camera position (two baseline corners and the two points where the sidelines meet the net), and the tool computes a homography from image to half-court coordinates. A new video reuses the corners of an earlier one if the still parts of both pictures match, and otherwise asks for them.
 3. Rally segmentation, local. Start and end times come from the video alone, with no API cost. The camera is fixed, so the player is the largest shape inside the calibrated half that differs from the background, and no pose model is needed. Ten times a second, small decision trees score the moment as play, start or end from position, speed, motion and stance. The best-fitting stretches become suggested rallies in `rally_candidates`, each with the probability that it is exactly one rally with both ends within a second. The first model is trained on two games labelled by eye from still frames (`crates/rallylog-detect/training`), so its probabilities are rough until it is trained on the user's confirmed games. Only rallies the user marked or confirmed are stored in `rallies`.
 4. Player tracking, local. A pose model finds the feet of the person inside the calibrated half, and the homography maps them to court positions. This gives the heatmap, distance covered and time to return to base.
-5. Rally labelling, API. The last six seconds of a rally and the first four of the next go to a video model with a JSON schema: who serves the next rally and from which service court, how the rally ended on the near side, the player's last shot, zone, confidence, one sentence of reasoning. The server decides the outcome, and the ending description is kept only to explain it. Once player tracking exists, the tracked player's position and swing at the first hit confirm the server locally.
+5. Rally labelling. The user tags how a point ended while confirming rallies. Gemini can do it instead, as an option that is off until the user turns it on for a session, because its clips leave the home network. With it, the last six seconds of a rally and the first four of the next go to a video model with a JSON schema: who serves the next rally and from which service court, how the rally ended on the near side, the player's last shot, zone, confidence, one sentence of reasoning. The server decides the outcome, and the ending description is kept only to explain it. Once player tracking exists, the tracked player's position and swing at the first hit confirm the server locally.
 6. Review. Labels under a confidence threshold go into a review queue in the web UI. Corrections are stored and reused as few-shot examples.
 7. Report. Aggregate in SQL, render the report, cut the rallies-only video with ffmpeg.
 
@@ -67,8 +67,8 @@ These are candidates to confirm in milestone 0: `axum` and `tokio` for the serve
   2. half-court calibration, player tracking and suggestions with rough probabilities, measured on that set
   3. learned probabilities and bulk confirmation
   4. export of single rallies and of the rallies-only video
-- Alongside M1: several videos uploaded in one go, and summary pages for one session and across sessions. They use the start and end of the marked rallies only (lengths and rests), and grow as later milestones add results.
-- M2: Gemini labelling, win/loss from next serve, report
+- Alongside M1: several videos uploaded in one go, rallies searched for without asking (unless switched off for an upload), and summary pages for one session and across sessions. The summaries use the start and end of rallies only (lengths and rests). They include suggestions that are not checked yet and are called provisional until the user has checked them all.
+- M2: tags for how points ended, optional Gemini labelling, win/loss from next serve, report
 - M3: heatmap, distance covered and time to return to base from the player tracks
 - M4: review queue, Jev confidence routing, comparison across sessions
 - M5: doubles (second track, per-player stats)
@@ -77,6 +77,5 @@ These are candidates to confirm in milestone 0: `axum` and `tokio` for the serve
 ## Open questions
 
 - I assumed the camera covers the tracked player's own half, filmed from behind. Is that right?
-- Is uploading match clips to a third-party API acceptable when other players are in frame?
 - Does the web UI need to be reachable from outside the home network?
 - Monthly API budget.

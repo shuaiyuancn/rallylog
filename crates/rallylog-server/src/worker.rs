@@ -2,12 +2,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use rallylog_core::{Game, Job, JobKind, NewRallyCandidate, Store, StoreError};
+use rallylog_core::{Game, GameId, Job, JobKind, NewRallyCandidate, Store, StoreError};
 use thiserror::Error;
 use tokio::sync::watch;
 use tracing::{error, info, warn};
 
 use crate::AppState;
+
+/// How many earlier camera positions a new game is compared with.
+const MAX_VIEWS: usize = 5;
 
 #[derive(Debug, Error)]
 pub enum WorkerError {
@@ -110,9 +113,14 @@ fn ingest(state: &AppState, game: &Game) -> Result<Save, String> {
         Path::to_path_buf,
     );
     let output = state.ingest.ingest(&original_path, &game_dir)?;
+    let find_rallies = game.find_rallies;
     Ok(Box::new(move |store| {
         let proxy = output.proxy_path.to_string_lossy();
-        store.set_game_media(game_id, Some(&proxy), Some(output.duration_s))
+        store.set_game_media(game_id, Some(&proxy), Some(output.duration_s))?;
+        if find_rallies {
+            store.enqueue_job(game_id, JobKind::Detect)?;
+        }
+        Ok(())
     }))
 }
 
@@ -123,7 +131,18 @@ fn detect(state: &AppState, game: &Game) -> Result<Save, String> {
         let store = state.store.lock().expect("store lock poisoned");
         store.get_court(game_id).map_err(|e| e.to_string())?
     };
-    let court = court.ok_or("the court is not marked")?;
+    let marked = court.is_some();
+    let court = match court {
+        Some(court) => court,
+        None if game.find_rallies => match court_from_same_view(state, game_id, proxy)? {
+            Some(court) => court,
+            // The start page asks the user for the corners, and marking them
+            // queues another search.
+            None => return Ok(Box::new(|_| Ok(()))),
+        },
+        None => return Err("the court is not marked".to_owned()),
+    };
+    let json = court.clone();
     let court = serde_json::from_str(&court).map_err(|e| e.to_string())?;
     let found: Vec<NewRallyCandidate> = state
         .detect
@@ -136,8 +155,41 @@ fn detect(state: &AppState, game: &Game) -> Result<Save, String> {
         })
         .collect();
     Ok(Box::new(move |store| {
-        store.replace_candidates(game_id, &found)
+        // If the user has marked the court meanwhile, that queued a new search.
+        if marked || store.adopt_court(game_id, &json)? {
+            store.replace_candidates(game_id, &found)?;
+        }
+        Ok(())
     }))
+}
+
+/// Corners marked in another game, if the camera has not moved since.
+fn court_from_same_view(
+    state: &AppState,
+    game_id: GameId,
+    proxy: &str,
+) -> Result<Option<String>, String> {
+    let courts = {
+        let store = state.store.lock().expect("store lock poisoned");
+        store.list_courts(game_id).map_err(|e| e.to_string())?
+    };
+    // One game for each set of corners is enough.
+    let mut tried: Vec<String> = Vec::new();
+    for (court, other) in courts {
+        if tried.contains(&court) {
+            continue;
+        }
+        if tried.len() == MAX_VIEWS {
+            break;
+        }
+        match state.detect.same_view(Path::new(proxy), Path::new(&other)) {
+            Ok(true) => return Ok(Some(court)),
+            Ok(false) => {}
+            Err(err) => warn!(game_id = game_id.0, error = %err, "could not compare the views"),
+        }
+        tried.push(court);
+    }
+    Ok(None)
 }
 
 pub async fn run_worker(

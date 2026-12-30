@@ -1,15 +1,17 @@
-//! What the marked rallies say about one session, and about several.
+//! What the rallies say about one session, and about several.
 //!
-//! Only start and end times are used here, so a rest is simply the time between
-//! two marked rallies. A rally nobody marked makes one rest too long, which is
-//! why the pages show medians and say when a session looks partly marked.
+//! Suggested rallies that the user has not checked count too, and the pages
+//! then call their results provisional. Only start and end times are used, so a
+//! rest is simply the time between two rallies. A missing rally makes one rest
+//! too long, which is why the pages show medians and say when a session looks
+//! incomplete.
 
 use std::sync::Arc;
 
 use axum::extract::{Path, RawQuery, State};
 use axum::response::Html;
 use maud::{Html as MaudHtml, html};
-use rallylog_core::{Game, GameId, Rally, StoreError};
+use rallylog_core::{Game, GameId, Store, StoreError};
 
 use crate::AppState;
 use crate::web::{AppError, layout};
@@ -26,6 +28,81 @@ const NOTABLE_CHANGE: f64 = 0.2;
 const FEWEST_EARLIER: usize = 3;
 /// Upper ends of the length groups, in seconds. The last group is open.
 const LENGTH_GROUPS: [f64; 3] = [5.0, 10.0, 20.0];
+
+/// How suggestions compared with rallies read from still pictures, in two games.
+const HOW_GOOD: &str = "In two trial games, about 1 in 10 rallies was missed and about 3 in 10 \
+     suggestions started or ended more than a second off.";
+
+/// A rally the user marked or confirmed, or a suggestion not checked yet.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Rally {
+    pub start_s: f64,
+    pub end_s: f64,
+    pub suggested: bool,
+}
+
+impl Rally {
+    fn length(&self) -> f64 {
+        self.end_s - self.start_s
+    }
+}
+
+/// The rallies of a game in order, with the suggestions still to be checked.
+pub(crate) fn rallies(store: &Store, id: GameId) -> Result<Vec<Rally>, StoreError> {
+    let marked: Vec<Rally> = store
+        .list_rallies(id)?
+        .iter()
+        .map(|r| Rally {
+            start_s: r.start_s,
+            end_s: r.end_s,
+            suggested: false,
+        })
+        .collect();
+    let suggested: Vec<Rally> = store
+        .list_candidates(id)?
+        .iter()
+        .filter(|c| !c.rejected)
+        .map(|c| Rally {
+            start_s: c.start_s,
+            end_s: c.end_s,
+            suggested: true,
+        })
+        .collect();
+    Ok(combine(marked, &suggested))
+}
+
+/// Adds the suggestions that no marked rally answers. As on the review page, a
+/// rally answers a suggestion if they share over half of the shorter one, and
+/// a suggestion gives way to the marks around it.
+fn combine(mut rallies: Vec<Rally>, suggested: &[Rally]) -> Vec<Rally> {
+    let shared = |a: &Rally, b: &Rally| a.end_s.min(b.end_s) - a.start_s.max(b.start_s);
+    let marked = rallies.clone();
+    for suggestion in suggested {
+        if marked
+            .iter()
+            .any(|m| shared(m, suggestion) > m.length().min(suggestion.length()) / 2.0)
+        {
+            continue;
+        }
+        let middle = f64::midpoint(suggestion.start_s, suggestion.end_s);
+        let mut rally = *suggestion;
+        for mark in &marked {
+            if shared(mark, &rally) <= 0.0 {
+                continue;
+            }
+            if mark.end_s < middle {
+                rally.start_s = mark.end_s;
+            } else {
+                rally.end_s = mark.start_s;
+            }
+        }
+        if rally.length() > 0.0 {
+            rallies.push(rally);
+        }
+    }
+    rallies.sort_by(|a, b| a.start_s.total_cmp(&b.start_s));
+    rallies
+}
 
 #[derive(Debug, Clone, PartialEq)]
 struct Halves {
@@ -50,6 +127,8 @@ impl Halves {
 #[derive(Debug, Clone, PartialEq)]
 struct Stats {
     lengths: Vec<f64>,
+    /// How many of the rallies are suggestions nobody has checked.
+    unchecked: usize,
     play_s: f64,
     median_length_s: f64,
     /// Position in `lengths`.
@@ -64,7 +143,7 @@ struct Stats {
 impl Stats {
     /// `None` when nothing is marked.
     fn new(rallies: &[Rally]) -> Option<Self> {
-        let lengths: Vec<f64> = rallies.iter().map(|r| r.end_s - r.start_s).collect();
+        let lengths: Vec<f64> = rallies.iter().map(Rally::length).collect();
         let rests: Vec<f64> = rallies
             .windows(2)
             .map(|w| w[1].start_s - w[0].end_s)
@@ -75,6 +154,7 @@ impl Stats {
             groups[LENGTH_GROUPS.iter().filter(|&end| length >= end).count()] += 1;
         }
         Some(Self {
+            unchecked: rallies.iter().filter(|r| r.suggested).count(),
             play_s: lengths.iter().sum(),
             median_length_s: median(&lengths)?,
             longest,
@@ -86,7 +166,7 @@ impl Stats {
         })
     }
 
-    fn partly_marked(&self) -> bool {
+    fn incomplete(&self) -> bool {
         self.lengths.len() < FEWEST_RALLIES
     }
 }
@@ -160,6 +240,7 @@ struct Bar {
     label: String,
     title: String,
     url: String,
+    unchecked: bool,
 }
 
 /// A round distance between grid lines that needs at most four of them.
@@ -194,11 +275,20 @@ fn bar_chart(name: &str, width: f64, bars: &[Bar]) -> MaudHtml {
                 a .item href=(bar.url) aria-label=(bar.title) {
                     title { (bar.title) }
                     rect .hit x=(px(x)) y=(px(TOP)) width=(px(slot)) height=(px(HEIGHT)) {}
-                    rect .bar x=(px(x + (slot - bar_width) / 2.0)) y=(px(y(bar.value)))
+                    rect .bar .unchecked[bar.unchecked] x=(px(x + (slot - bar_width) / 2.0)) y=(px(y(bar.value)))
                         width=(px(bar_width)) height=(px(bottom - y(bar.value))) rx="2" {}
                 }
                 text x=(px(x + slot / 2.0)) y=(px(bottom + 16.0)) text-anchor="middle" { (bar.label) }
             }
+        }
+    }
+}
+
+fn legend(unchecked: &str) -> MaudHtml {
+    html! {
+        p .legend {
+            span .key {} "Marked or confirmed"
+            span .key .unchecked {} (unchecked)
         }
     }
 }
@@ -229,13 +319,13 @@ pub(crate) async fn session_page(
     Path(id): Path<i64>,
 ) -> Result<Html<String>, AppError> {
     let store = Arc::clone(&state.store);
-    let (game, rallies) = tokio::task::spawn_blocking(move || {
+    let (game, found) = tokio::task::spawn_blocking(move || {
         let guard = store.lock().expect("store lock poisoned");
         let Some(game) = guard.get_game(GameId(id))? else {
             return Ok(None);
         };
-        let rallies = guard.list_rallies(game.id)?;
-        Ok::<_, StoreError>(Some((game, rallies)))
+        let found = rallies(&guard, game.id)?;
+        Ok::<_, StoreError>(Some((game, found)))
     })
     .await??
     .ok_or_else(|| AppError::NotFound(format!("Game {id} not found.")))?;
@@ -244,10 +334,10 @@ pub(crate) async fn session_page(
         style { (STYLE) }
         p { a href=(format!("/games/{id}")) { "Back to " (game.title) } }
         h2 { "Summary: " (game.title) }
-        @if let Some(stats) = Stats::new(&rallies) {
-            (render_session(&game, &rallies, &stats))
+        @if let Some(stats) = Stats::new(&found) {
+            (render_session(&game, &found, &stats))
         } @else {
-            p { "No rallies are marked yet." }
+            p { "There are no rallies yet." }
             @if game.proxy_path.is_some() {
                 p { a href=(format!("/games/{id}/review")) { "Mark rallies" } }
             }
@@ -278,23 +368,35 @@ fn render_session(game: &Game, rallies: &[Rally], stats: &Stats) -> MaudHtml {
                 String::new()
             },
             title: format!(
-                "Rally {}: {}, at {}",
+                "Rally {}: {}, at {}{}",
                 i + 1,
                 seconds(*length),
-                clock(rally.start_s)
+                clock(rally.start_s),
+                if rally.suggested { ", not checked" } else { "" }
             ),
+            unchecked: rally.suggested,
             url: rally_url(game.id, rally),
         })
         .collect();
 
     html! {
         p .note {
-            "From rallies marked by hand, between " (clock(rallies[0].start_s)) " and "
+            @if stats.unchecked == 0 { "From rallies you marked or confirmed, between " }
+            @else { "Rallies between " }
+            (clock(rallies[0].start_s)) " and "
             (clock(rallies[count - 1].end_s))
             @if let Some(duration) = game.duration_s { " of a " (clock(duration)) " video" }
             "."
-            @if stats.partly_marked() {
-                " A full game has at least " (FEWEST_RALLIES) " rallies, so this one may be only partly marked."
+            @if stats.incomplete() {
+                " A full game has at least " (FEWEST_RALLIES) " rallies, so some may be missing here."
+            }
+        }
+        @if stats.unchecked > 0 {
+            p .provisional {
+                strong { "Provisional. " }
+                (stats.unchecked) " of " (count) " rallies are suggestions you have not checked. "
+                (HOW_GOOD) " "
+                a href=(format!("/games/{}/review", game.id.0)) { "Check them" }
             }
         }
         dl .tiles {
@@ -319,6 +421,7 @@ fn render_session(game: &Game, rallies: &[Rally], stats: &Stats) -> MaudHtml {
         h3 { "Length of each rally, in seconds" }
         p .note { "In the order they were played. Click a bar to watch the rally." }
         (bar_chart("Length of each rally in seconds", 860.0, &bars))
+        @if stats.unchecked > 0 { (legend("Not checked yet")) }
         h3 { "Short and long rallies" }
         table {
             thead { tr { th { "Length" } th .n { "Rallies" } th .n { "Share" } } }
@@ -333,14 +436,23 @@ fn render_session(game: &Game, rallies: &[Rally], stats: &Stats) -> MaudHtml {
             }
         }
         h3 { "All rallies" }
+        (rally_table(game.id, rallies))
+    }
+}
+
+fn rally_table(id: GameId, rallies: &[Rally]) -> MaudHtml {
+    html! {
         table {
             thead { tr { th .n { "Rally" } th .n { "Starts at" } th .n { "Length" } th .n { "Rest after" } } }
             tbody {
                 @for (i, rally) in rallies.iter().enumerate() {
                     tr {
-                        td .n { a href=(rally_url(game.id, rally)) { (i + 1) } }
+                        td .n {
+                            @if rally.suggested { "not checked " }
+                            a href=(rally_url(id, rally)) { (i + 1) }
+                        }
                         td .n { (clock(rally.start_s)) }
-                        td .n { (seconds(stats.lengths[i])) }
+                        td .n { (seconds(rally.length())) }
                         td .n {
                             @if let Some(next) = rallies.get(i + 1) { (seconds(next.start_s - rally.end_s)) }
                             @else { "-" }
@@ -417,7 +529,7 @@ pub(crate) async fn across_page(
         let mut sessions = Vec::new();
         let mut unmarked = 0_usize;
         for game in guard.list_games()?.into_iter().rev() {
-            match Stats::new(&guard.list_rallies(game.id)?) {
+            match Stats::new(&rallies(&guard, game.id)?) {
                 Some(measured) => sessions.push(Session {
                     game,
                     stats: measured,
@@ -446,16 +558,22 @@ fn render_across(
     is_chosen: &dyn Fn(&Session) -> bool,
 ) -> MaudHtml {
     if sessions.is_empty() {
-        return html! { p { "No session has marked rallies yet." } };
+        return html! { p { "No session has rallies yet." } };
     }
     let shown: Vec<&Session> = sessions.iter().filter(|s| is_chosen(s)).collect();
+    let unchecked: usize = shown.iter().map(|s| s.stats.unchecked).sum();
+    let checked: Vec<String> = sessions
+        .iter()
+        .filter(|s| s.stats.unchecked == 0)
+        .map(|s| format!("game={}", s.game.id.0))
+        .collect();
     let rallies: usize = shown.iter().map(|s| s.stats.lengths.len()).sum();
     let play_s: f64 = shown.iter().map(|s| s.stats.play_s).sum();
-    // A half-marked session would look like a change in play.
+    // A session with missing rallies would look like a change in play.
     let full: Vec<&Session> = shown
         .iter()
         .copied()
-        .filter(|s| !s.stats.partly_marked())
+        .filter(|s| !s.stats.incomplete())
         .collect();
     let sentences = across_sentences(&full);
     let bars = |value: fn(&Stats) -> Option<f64>| -> Vec<Bar> {
@@ -469,6 +587,7 @@ fn render_across(
                     value,
                     label: (i + 1).to_string(),
                     title: format!("{}: {}", s.game.title, seconds(value)),
+                    unchecked: s.stats.unchecked > 0,
                     url: format!("/games/{}/summary", s.game.id.0),
                 })
             })
@@ -477,10 +596,19 @@ fn render_across(
 
     html! {
         p .note {
-            "From rallies marked by hand, in the order the videos were uploaded."
+            "In the order the videos were uploaded."
             @if unmarked > 0 {
                 " Not included: " (unmarked) @if unmarked == 1 { " session" } @else { " sessions" }
-                " without marked rallies."
+                " without rallies."
+            }
+        }
+        @if unchecked > 0 {
+            p .provisional {
+                strong { "Provisional. " }
+                (unchecked) " of " (rallies) " rallies are suggestions you have not checked. " (HOW_GOOD)
+                @if !checked.is_empty() {
+                    " " a href=(format!("/summary?{}", checked.join("&"))) { "Show only fully checked sessions" }
+                }
             }
         }
         dl .tiles {
@@ -492,7 +620,7 @@ fn render_across(
             ul { @for sentence in &sentences { li { (sentence) } } }
         }
         @if full.len() < FEWEST_EARLIER + 1 {
-            p .note { "The latest session is compared with earlier ones from " (FEWEST_EARLIER + 1) " fully marked sessions on." }
+            p .note { "Once " (FEWEST_EARLIER + 1) " sessions have at least " (FEWEST_RALLIES) " rallies each, the latest is compared with the earlier ones." }
         }
         div .pair {
             div {
@@ -504,13 +632,20 @@ fn render_across(
                 (bar_chart("Median rest in seconds, by session", 420.0, &bars(|s| s.median_rest_s)))
             }
         }
+        @if unchecked > 0 { (legend("Not fully checked yet")) }
+        (session_table(sessions, is_chosen))
+    }
+}
+
+fn session_table(sessions: &[Session], is_chosen: &dyn Fn(&Session) -> bool) -> MaudHtml {
+    html! {
         form method="get" action="/summary" style="max-width: none" {
             div .wide {
                 table {
                     thead {
                         tr {
                             th { "Include" } th .n { "No." } th { "Session" } th .n { "Rallies" }
-                            th .n { "In play" } th .n { "Median rally" } th .n { "Longest" } th .n { "Median rest" }
+                            th .n { "To check" } th .n { "In play" } th .n { "Median rally" } th .n { "Longest" } th .n { "Median rest" }
                         }
                     }
                     tbody {
@@ -523,9 +658,10 @@ fn render_across(
                                 td .n { (i + 1) }
                                 td {
                                     a href=(format!("/games/{}/summary", s.game.id.0)) { (s.game.title) }
-                                    @if s.stats.partly_marked() { " (may be partly marked)" }
+                                    @if s.stats.incomplete() { " (some rallies may be missing)" }
                                 }
                                 td .n { (s.stats.lengths.len()) }
+                                td .n { (s.stats.unchecked) }
                                 td .n { (clock(s.stats.play_s)) }
                                 td .n { (seconds(s.stats.median_length_s)) }
                                 td .n { (seconds(s.stats.lengths[s.stats.longest])) }
@@ -542,27 +678,20 @@ fn render_across(
 
 #[cfg(test)]
 mod tests {
-    use rallylog_core::RallyId;
-
     use super::*;
 
     /// Rallies from (length, rest after) pairs.
     fn rallies(times: &[(f64, f64)]) -> Vec<Rally> {
         let mut t = 10.0;
-        (1..)
-            .zip(times)
-            .map(|(index, (length, rest))| {
+        times
+            .iter()
+            .map(|(length, rest)| {
                 let start_s = t;
                 t += length + rest;
                 Rally {
-                    id: RallyId(i64::from(index)),
-                    game_id: GameId(1),
-                    index,
                     start_s,
                     end_s: start_s + length,
-                    server: None,
-                    serve_court: None,
-                    outcome: None,
+                    suggested: false,
                 }
             })
             .collect()
@@ -587,7 +716,7 @@ mod tests {
         assert!(near(stats.median_rest_s.expect("rest"), 12.0));
         assert_eq!(stats.longest, 1);
         assert_eq!(stats.groups, [1, 2, 0, 1]);
-        assert!(stats.partly_marked());
+        assert!(stats.incomplete());
         assert_eq!(session_sentences(&stats), Vec::<String>::new());
 
         let one = Stats::new(&rallies(&[(4.0, 0.0)])).expect("stats");
@@ -622,6 +751,7 @@ mod tests {
                 proxy_path: None,
                 duration_s: None,
                 created_at: String::new(),
+                find_rallies: false,
             },
             stats: Stats::new(&rallies(&[(length, 10.0); 21])).expect("stats"),
         };
@@ -637,6 +767,32 @@ mod tests {
             across_sentences(&refs),
             ["The median rally in the latest session, S4, was 9.0 s. \
                  The 3 sessions before it averaged 6.0 s."]
+        );
+    }
+
+    #[test]
+    fn unanswered_suggestions_join_the_marks() {
+        let rally = |start_s, end_s, suggested| Rally {
+            start_s,
+            end_s,
+            suggested,
+        };
+        let marked = vec![rally(10.0, 20.0, false), rally(40.0, 50.0, false)];
+        let suggested = [
+            rally(1.0, 5.0, true),
+            rally(12.0, 24.0, true), // answered by the first mark
+            rally(18.0, 30.0, true), // starts during it
+            rally(35.0, 42.0, true), // ends during the second
+        ];
+        assert_eq!(
+            combine(marked, &suggested),
+            [
+                rally(1.0, 5.0, true),
+                rally(10.0, 20.0, false),
+                rally(20.0, 30.0, true),
+                rally(35.0, 40.0, true),
+                rally(40.0, 50.0, false),
+            ]
         );
     }
 
