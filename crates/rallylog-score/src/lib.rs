@@ -203,6 +203,10 @@ pub fn follow(rallies: &[Seen]) -> Vec<ScoredRally> {
 fn advance(costs: &[f64], rally: &Seen, next: &Seen) -> (Vec<f64>, Vec<Option<Step>>) {
     let mut out = vec![f64::INFINITY; STATES];
     let mut steps = vec![None; STATES];
+    // Each state is reached in many ways, but looks the same every time.
+    let looks: Vec<f64> = (0..STATES)
+        .map(|to| State::at(to).cost(next.stance))
+        .collect();
     for (from, &before) in costs.iter().enumerate() {
         if before.is_infinite() {
             continue;
@@ -220,10 +224,11 @@ fn advance(costs: &[f64], rally: &Seen, next: &Seen) -> (Vec<f64>, Vec<Option<St
                     far_astray: to.far_astray != far,
                     ..to
                 };
-                let total = before + cost + extra + to.cost(next.stance);
-                if total < out[to.index()] {
-                    out[to.index()] = total;
-                    steps[to.index()] = Some(Step { from, outcome, gap });
+                let to = to.index();
+                let total = before + cost + extra + looks[to];
+                if total < out[to] {
+                    out[to] = total;
+                    steps[to] = Some(Step { from, outcome, gap });
                 }
             }
         };

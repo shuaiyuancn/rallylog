@@ -633,6 +633,7 @@ async fn rallies_are_found_without_asking() {
     // The game marked by hand says so too, or nobody would know.
     let index = page("/").await;
     assert_eq!(asks(&index), 4);
+    assert!(!index.contains("class=\"result\""), "nothing to score yet");
     assert!(index.contains("4 games have no court corners"));
     assert!(page("/games/2").await.contains("/games/2/review#corners"));
     let search = &suggestions(&app, 1).await["search"];
@@ -672,6 +673,8 @@ async fn rallies_are_found_without_asking() {
     assert_eq!(saved(&app).await[0]["ending"], "net");
     let outdated = r#"[{"start_s":3.0,"end_s":9.0}]"#;
     assert_eq!(save(&app, confirmed, outdated).await, StatusCode::CONFLICT);
+    let index = page("/").await;
+    assert!(index.contains("<td class=\"result\">Unfinished</td><td class=\"n\">0–1</td>"));
     let tagged_page = page(summary).await;
     assert!(tagged_page.contains("Lost: you hit the net"));
     assert!(tagged_page.contains("0–1"));
