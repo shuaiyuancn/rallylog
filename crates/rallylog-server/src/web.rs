@@ -17,6 +17,7 @@ use tracing::error;
 
 use crate::export::Export;
 use crate::label::Labels;
+use crate::points::Points;
 use crate::ui::{Page, Tone, banner, crumbs, duration, layout, time, timeline};
 use crate::{AppState, export, label, review, suggest, summary, ui};
 
@@ -124,6 +125,8 @@ struct GameSummary {
     needs_court: bool,
     rallies: Vec<summary::Rally>,
     unchecked: usize,
+    /// `None` if nothing says who won the rallies.
+    points: Option<Points>,
 }
 
 async fn index(State(state): State<AppState>) -> Result<Html<String>, AppError> {
@@ -132,11 +135,13 @@ async fn index(State(state): State<AppState>) -> Result<Html<String>, AppError> 
         let guard = store.lock().expect("store lock poisoned");
         let games = guard.list_games()?;
         let mut out = Vec::with_capacity(games.len());
+        let mut tracks = Vec::with_capacity(games.len());
         for game in games {
             let jobs = guard.list_jobs(game.id)?;
             let rallies = summary::rallies(&guard, game.id)?;
             let unchecked = rallies.iter().filter(|r| r.suggested).count();
             let needs_court = needs_court(&guard, &game)?;
+            tracks.push(summary::track(&guard, game.id)?);
             out.push(GameSummary {
                 game,
                 last_job: jobs
@@ -146,7 +151,13 @@ async fn index(State(state): State<AppState>) -> Result<Html<String>, AppError> 
                 needs_court,
                 rallies,
                 unchecked,
+                points: None,
             });
+        }
+        // Scoring takes a while, and nothing else should wait for it.
+        drop(guard);
+        for (entry, track) in out.iter_mut().zip(&tracks) {
+            entry.points = Points::new(&entry.rallies, track.as_ref(), None);
         }
         Ok(out)
     })
@@ -544,6 +555,13 @@ fn render_row(entry: &GameSummary) -> MaudHtml {
                 a href=(url) data-title=(entry.game.title) { (entry.game.title) }
                 span .sub { (time(&entry.game.created_at)) }
             }
+            @if let Some(points) = &entry.points {
+                td .result { (points.standing().word()) }
+                td .n { (points.final_points().as_deref().unwrap_or("-")) }
+            } @else {
+                td .none { "-" }
+                td .n .none { "-" }
+            }
             td {
                 @if is_busy(entry) {
                     span .busy { span .status { (status) } }
@@ -602,6 +620,8 @@ fn render_index(games: &[GameSummary]) -> MaudHtml {
                             thead {
                                 tr {
                                     th { "Game" }
+                                    th { "Result" }
+                                    th .n { "Points" }
                                     th { "Status" }
                                     th .n { "Duration" }
                                     th { "When rallies were played" }

@@ -35,6 +35,28 @@ fn stance(place: Place) -> Stance {
     }
 }
 
+/// How a game stands after its last rally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Standing {
+    Won,
+    Lost,
+    /// The rallies stop before either side has won.
+    Unfinished,
+    /// Too few rallies have a clear winner to name a score.
+    Unclear,
+}
+
+impl Standing {
+    pub(crate) const fn word(self) -> &'static str {
+        match self {
+            Self::Won => "Won",
+            Self::Lost => "Lost",
+            Self::Unfinished => "Unfinished",
+            Self::Unclear => "Unclear",
+        }
+    }
+}
+
 /// Points won and lost under some condition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct Tally {
@@ -78,13 +100,14 @@ pub(crate) struct Points {
 }
 
 impl Points {
-    /// `None` if there is neither a track nor an answer from the user.
+    /// `None` without rallies, or with neither a track nor an answer from the
+    /// user.
     pub(crate) fn new(
         rallies: &[Rally],
         track: Option<&movement::Track>,
         movement: Option<&Movement>,
     ) -> Option<Self> {
-        if track.is_none() && rallies.iter().all(|r| r.ending.is_none()) {
+        if rallies.is_empty() || (track.is_none() && rallies.iter().all(|r| r.ending.is_none())) {
             return None;
         }
         let seen: Vec<Seen> = rallies
@@ -158,18 +181,32 @@ impl Points {
             .map_or_else(GameScore::default, |p| p.scored.score_after)
     }
 
+    pub(crate) fn standing(&self) -> Standing {
+        let end = self.end();
+        match (self.reliable(), is_over(end), end.near > end.far) {
+            (false, ..) => Standing::Unclear,
+            (true, false, _) => Standing::Unfinished,
+            (true, true, true) => Standing::Won,
+            (true, true, false) => Standing::Lost,
+        }
+    }
+
+    /// The points of both sides after the last rally, the player's first.
+    /// `None` if they are unclear.
+    pub(crate) fn final_points(&self) -> Option<String> {
+        self.reliable().then(|| show(self.end()))
+    }
+
     /// What the last score is, and the score.
     pub(crate) fn score(&self) -> (&'static str, String) {
-        if !self.reliable() {
-            return ("Score", "unclear".to_owned());
-        }
-        let end = self.end();
-        let label = match (is_over(end), end.near > end.far) {
-            (true, true) => "You won",
-            (true, false) => "You lost",
-            (false, _) => "Score so far",
+        let label = match self.standing() {
+            Standing::Won => "You won",
+            Standing::Lost => "You lost",
+            Standing::Unfinished => "Score so far",
+            Standing::Unclear => "Score",
         };
-        (label, show(end))
+        let score = self.final_points();
+        (label, score.unwrap_or_else(|| "unclear".to_owned()))
     }
 
     /// The cells for one rally in the table of all rallies.
@@ -488,6 +525,7 @@ mod tests {
         rallies[7].ending = Some(Ending::Net);
         let told = points(&rallies);
         assert_eq!(told.score(), ("Score so far", "6–2".to_owned()));
+        assert_eq!(told.standing(), Standing::Unfinished);
         assert_eq!(told.unsure(), 0);
         assert_eq!(endings(&[&told]), [(Ending::Net, 1)]);
         let games = [&told];
@@ -503,6 +541,32 @@ mod tests {
         assert!(Points::new(&rallies[..7], None, None).is_none());
         let answers = Points::new(&rallies, None, None).expect("points");
         assert_eq!(answers.score().1, "unclear");
+        assert_eq!(answers.standing(), Standing::Unclear);
+        assert_eq!(answers.final_points(), None);
+        assert!(Points::new(&[], Some(&track), None).is_none(), "not 0–0");
+    }
+
+    #[test]
+    fn a_finished_game_is_won_or_lost() {
+        let game = |last: Ending, other: Ending| {
+            let rallies: Vec<Rally> = (0_u8..38)
+                .map(|i| Rally {
+                    start_s: f64::from(i) * 11.0,
+                    end_s: f64::from(i) * 11.0 + 6.0,
+                    suggested: false,
+                    // Seventeen points for the loser, all before the 35th rally.
+                    ending: Some(if i < 34 && i % 2 == 0 { other } else { last }),
+                    guess: None,
+                })
+                .collect();
+            Points::new(&rallies, None, None).expect("points")
+        };
+        let won = game(Ending::Winner, Ending::Net);
+        assert_eq!(won.standing(), Standing::Won);
+        assert_eq!(won.final_points().as_deref(), Some("21–17"));
+        let lost = game(Ending::Net, Ending::Winner);
+        assert_eq!(lost.standing(), Standing::Lost);
+        assert_eq!(lost.final_points().as_deref(), Some("17–21"));
     }
 
     #[test]

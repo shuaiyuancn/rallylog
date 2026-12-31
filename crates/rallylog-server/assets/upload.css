@@ -12,9 +12,10 @@
 #uploads progress { width: 10rem; }
 
 .games td { height: 3.5rem; }
-.games .title { width: 34%; font-weight: 500; overflow-wrap: anywhere; }
+.games .title { width: 28%; font-weight: 500; overflow-wrap: anywhere; }
 .games .title .sub { display: block; font-weight: 400; }
-.games .where { width: 26%; }
+.games .where { width: 22%; }
+.games .result { font-weight: 500; }
 .games .quiet { color: var(--color-text-secondary); }
 @media (max-width: 800px) {
   .games, .games tbody { display: block; }
