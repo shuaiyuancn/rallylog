@@ -10,7 +10,7 @@ use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post, put};
 use maud::{DOCTYPE, Html as MaudHtml, html};
-use rallylog_core::{Game, GameId, Job, JobKind, JobStatus, StoreError};
+use rallylog_core::{Game, GameId, Job, JobKind, JobStatus, Store, StoreError};
 use serde::Deserialize;
 use tokio::io::AsyncWriteExt;
 use tracing::error;
@@ -104,10 +104,19 @@ async fn healthz() -> impl IntoResponse {
     (StatusCode::OK, "ok")
 }
 
+fn needs_court(store: &Store, game: &Game) -> Result<bool, StoreError> {
+    Ok(game.proxy_path.is_some() && store.get_court(game.id)?.is_none())
+}
+
+/// The review page, ready for the corners to be dragged into place.
+pub(crate) fn corners_url(id: GameId) -> String {
+    format!("/games/{}/review#corners", id.0)
+}
+
 struct GameSummary {
     game: Game,
     last_job: Option<(JobKind, JobStatus)>,
-    /// Rallies are to be found, but nobody has said where the court is.
+    /// The video is ready, but nobody has said where the court is.
     needs_court: bool,
     marked: usize,
     unchecked: usize,
@@ -123,9 +132,7 @@ async fn index(State(state): State<AppState>) -> Result<Html<String>, AppError> 
             let jobs = guard.list_jobs(game.id)?;
             let rallies = summary::rallies(&guard, game.id)?;
             let unchecked = rallies.iter().filter(|r| r.suggested).count();
-            let needs_court = game.find_rallies
-                && game.proxy_path.is_some()
-                && guard.get_court(game.id)?.is_none();
+            let needs_court = needs_court(&guard, &game)?;
             out.push(GameSummary {
                 game,
                 last_job: jobs
@@ -358,7 +365,7 @@ async fn stream_video_field(
 }
 
 /// What the page of a game shows.
-type GamePage = (Game, Vec<Job>, Export, Option<Labels>);
+type GamePage = (Game, bool, Vec<Job>, Export, Option<Labels>);
 
 async fn show_game(
     State(state): State<AppState>,
@@ -369,22 +376,23 @@ async fn show_game(
         let Some(game) = guard.get_game(GameId(id))? else {
             return Ok(None);
         };
+        let needs_court = needs_court(&guard, &game)?;
         let jobs = guard.list_jobs(game.id)?;
         let rallies = guard.list_rallies(game.id)?;
         let guesses = guard.list_ending_guesses(game.id)?;
         drop(guard);
         let labels = Labels::load(&state, &rallies, &guesses, &jobs);
         let export = Export::load(&state, game.id, &rallies, &jobs);
-        Ok(Some((game, jobs, export, labels)))
+        Ok(Some((game, needs_court, jobs, export, labels)))
     })
     .await??;
 
-    let Some((game, jobs, export, labels)) = found else {
+    let Some((game, needs_court, jobs, export, labels)) = found else {
         return Err(AppError::NotFound(format!("Game {id} not found.")));
     };
 
     Ok(Html(
-        render_game(&game, &jobs, &export, labels.as_ref()).into_string(),
+        render_game(&game, needs_court, &jobs, &export, labels.as_ref()).into_string(),
     ))
 }
 
@@ -458,6 +466,7 @@ pub(crate) fn layout(title: &str, body: &MaudHtml) -> MaudHtml {
                     "th, td { border: 1px solid #ddd; padding: 0.5rem; text-align: left; }"
                     "th { background: #f5f5f5; }"
                     "form { display: grid; gap: 0.75rem; max-width: 480px; margin-bottom: 2rem; }"
+                    ".notice { padding: 0.6rem 0.8rem; border-left: 4px solid #a86a00; background: #fdf3e0; }"
                     ".error { color: #b00020; font-family: monospace; white-space: pre-wrap; }"
                 }
             }
@@ -470,6 +479,8 @@ pub(crate) fn layout(title: &str, body: &MaudHtml) -> MaudHtml {
         }
     }
 }
+
+const WHY_CORNERS: &str = "Without them rallylog cannot find rallies or measure your movement.";
 
 fn is_busy(game: &GameSummary) -> bool {
     matches!(
@@ -488,6 +499,31 @@ fn status_text(last_job: Option<(JobKind, JobStatus)>) -> String {
         }
         Some((JobKind::Detect, JobStatus::Failed)) => "done, rally search failed".to_owned(),
         Some((_, status)) => status.as_str().to_owned(),
+    }
+}
+
+/// Names the games without corners, which are easy to miss in a long list.
+fn render_missing_corners(games: &[GameSummary]) -> MaudHtml {
+    let missing: Vec<&Game> = games
+        .iter()
+        .filter(|entry| entry.needs_court && !is_busy(entry))
+        .map(|entry| &entry.game)
+        .collect();
+    html! {
+        @if !missing.is_empty() {
+            p .notice {
+                strong {
+                    (missing.len())
+                    @if missing.len() == 1 { " game has" } @else { " games have" }
+                    " no court corners: "
+                }
+                @for (i, game) in missing.iter().enumerate() {
+                    @if i > 0 { ", " }
+                    a href=(corners_url(game.id)) { (game.title) }
+                }
+                ". " (WHY_CORNERS)
+            }
+        }
     }
 }
 
@@ -519,6 +555,7 @@ fn render_index(games: &[GameSummary]) -> MaudHtml {
                     p { "No games uploaded yet." }
                 } @else {
                     p { a href="/summary" { "Summary across sessions" } }
+                    (render_missing_corners(games))
                     table {
                         thead {
                             tr {
@@ -539,7 +576,7 @@ fn render_index(games: &[GameSummary]) -> MaudHtml {
                                     td {
                                         (status_text(entry.last_job))
                                         @if entry.needs_court && !is_busy(entry) {
-                                            ", " a href=(format!("{url}/review")) { "mark the court corners" }
+                                            ", " a href=(corners_url(entry.game.id)) { "mark the court corners" }
                                         }
                                     }
                                     td {
@@ -572,7 +609,13 @@ fn render_index(games: &[GameSummary]) -> MaudHtml {
     )
 }
 
-fn render_game(game: &Game, jobs: &[Job], export: &Export, labels: Option<&Labels>) -> MaudHtml {
+fn render_game(
+    game: &Game,
+    needs_court: bool,
+    jobs: &[Job],
+    export: &Export,
+    labels: Option<&Labels>,
+) -> MaudHtml {
     layout(
         &game.title,
         &html! {
@@ -583,6 +626,13 @@ fn render_game(game: &Game, jobs: &[Job], export: &Export, labels: Option<&Label
                     a href=(format!("/games/{}/review", game.id.0)) { "Mark rallies" }
                     " · "
                     a href=(format!("/games/{}/summary", game.id.0)) { "Summary" }
+                }
+                @if needs_court {
+                    p .notice {
+                        strong { "This game has no court corners. " }
+                        (WHY_CORNERS) " "
+                        a href=(corners_url(game.id)) { "Mark the court corners" }
+                    }
                 }
                 (export.render(game))
                 @if let Some(labels) = labels { (labels.render(game.id)) }

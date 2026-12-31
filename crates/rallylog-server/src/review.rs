@@ -265,6 +265,14 @@ pub(crate) async fn page(
                         }
                     }
                 }
+                div #marking .controls hidden {
+                    span {
+                        "Drag the dots to the corners of the near half: two on the baseline, "
+                        "and two on the floor where the outer sidelines meet the net."
+                    }
+                    button type="button" data-action="save-court" { "Find rallies" }
+                    button type="button" data-action="cancel-court" { "Cancel" }
+                }
                 div .now {
                     strong #time { "0:00.0" }
                     span #speed { "1×" }
@@ -311,14 +319,6 @@ pub(crate) async fn page(
                 div .controls {
                     button #mark-court type="button" data-action="mark-court" disabled { "Suggest rallies" }
                     span #searching role="status" {}
-                }
-                div #marking .controls hidden {
-                    span {
-                        "Drag the dots to the corners of the near half: two on the baseline, "
-                        "and two on the floor where the outer sidelines meet the net."
-                    }
-                    button type="button" data-action="save-court" { "Find rallies" }
-                    button type="button" data-action="cancel-court" { "Cancel" }
                 }
                 (hints())
             }

@@ -247,14 +247,24 @@
     }
     court = found.court ?? found.last_court;
     $("mark-court").disabled = false;
-    $("mark-court").textContent = found.search ? "Suggest again" : "Suggest rallies";
+    $("mark-court").textContent = !found.court
+      ? "Mark the court corners"
+      : found.search ? "Suggest again" : "Suggest rallies";
     const searching = found.search === "queued" || found.search === "running";
     if (searching) {
       $("searching").textContent = "Looking for rallies. You can go on marking.";
       setTimeout(loadSuggestions, SEARCH_POLL_MS);
       return;
     }
-    $("searching").textContent = found.search === "failed" ? `No suggestions: ${found.error}` : "";
+    $("searching").textContent = found.search === "failed"
+      ? `No suggestions: ${found.error}`
+      : found.court ? "" : "Not marked yet. Needed to find rallies and measure your movement.";
+    if (!found.court && location.hash === "#corners") {
+      // Only once: the page asks for suggestions again later.
+      history.replaceState(null, "", location.pathname);
+      if (video.videoWidth) actions["mark-court"]();
+      else video.addEventListener("loadedmetadata", actions["mark-court"], { once: true });
+    }
     suggestions = found.candidates;
     picked = null;
     drawMarks();
