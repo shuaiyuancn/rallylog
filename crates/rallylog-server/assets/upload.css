@@ -1,8 +1,27 @@
-#drop { border: 2px dashed #999; border-radius: 8px; padding: 1.5rem; text-align: center; }
-#drop.over { border-color: #1f4e96; background: #eef4fc; }
-#uploads { list-style: none; margin: 1rem 0; padding: 0; }
-#uploads li { display: flex; flex-wrap: wrap; gap: 0.25rem 1rem; align-items: center; padding: 0.4rem 0; border-bottom: 1px solid #ddd; }
+#drop { display: grid; justify-items: center; gap: var(--spacing-3); padding: var(--spacing-8) var(--spacing-4); border: 1px dashed var(--color-icon-secondary); border-radius: var(--radius-container); background: var(--color-background-surface); text-align: center; transition: background-color 125ms; }
+#drop > .icon { width: 1.5rem; height: 1.5rem; color: var(--color-icon-secondary); }
+#drop.over { border: 1px solid var(--color-info); background: var(--color-info-muted); box-shadow: var(--shadow-inset-selected); }
+#drop.over > .icon { color: inherit; }
+#files:focus-visible + .button { outline: 2px solid var(--color-info); outline-offset: 3px; }
+#uploads { padding: 0 var(--spacing-4); border-radius: var(--radius-container); background: var(--color-background-surface); list-style: none; }
+#uploads li { display: flex; flex-wrap: wrap; gap: var(--spacing-1) var(--spacing-4); align-items: center; min-height: 3rem; padding: var(--spacing-2) 0; }
+#uploads li + li { border-top: 1px solid var(--color-border); }
 #uploads .name { flex: 1 1 14rem; overflow-wrap: anywhere; }
-#uploads .state { color: #555; }
-#uploads .bad { color: #b00020; }
+#uploads .state { display: flex; flex-wrap: wrap; align-items: center; gap: var(--spacing-2); color: var(--color-text-secondary); }
+#uploads .bad { color: var(--color-text-error); }
 #uploads progress { width: 10rem; }
+
+.games td { height: 3.5rem; }
+.games .title { width: 34%; font-weight: 500; overflow-wrap: anywhere; }
+.games .title .sub { display: block; font-weight: 400; }
+.games .where { width: 26%; }
+.games .quiet { color: var(--color-text-secondary); }
+@media (max-width: 800px) {
+  .games, .games tbody { display: block; }
+  .games thead { display: none; }
+  .games tr { display: grid; grid-template-columns: 1fr auto; gap: var(--spacing-1) var(--spacing-4); padding: var(--spacing-3) var(--spacing-4); }
+  .games tr + tr { border-top: 1px solid var(--color-border); }
+  .games td, .games td:first-child, .games td:last-child { width: auto; height: auto; padding: 0; border: 0; }
+  .games td.title, .games td.where { width: auto; grid-column: 1 / -1; }
+  .games .where:empty, .games .none { display: none; }
+}

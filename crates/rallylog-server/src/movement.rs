@@ -306,18 +306,15 @@ pub(crate) fn heatmap(movement: &Movement) -> MaudHtml {
                 @if *share > 0.0 {
                     rect .cell x=(x(from[0])) y=(y(from[1] + CELL_M))
                         width=(px(CELL_M * SCALE)) height=(px(CELL_M * SCALE))
-                        fill-opacity=(format!("{:.3}", share / most)) {
-                        title { (format!("{:.1}% of the time", 100.0 * share)) }
-                    }
+                        fill-opacity=(format!("{:.3}", share / most))
+                        data-tip=(format!("{:.1}% of the time", 100.0 * share)) {}
                 }
             }
             @for [x1, y1, x2, y2] in lines {
                 line x1=(x(x1)) y1=(y(y1)) x2=(x(x2)) y2=(y(y2)) {}
             }
             line .net x1=(x(0.0)) y1=(y(LENGTH_M)) x2=(x(WIDTH_M)) y2=(y(LENGTH_M)) {}
-            circle cx=(x(movement.middle[0])) cy=(y(movement.middle[1])) r="6" {
-                title { "Your middle" }
-            }
+            circle cx=(x(movement.middle[0])) cy=(y(movement.middle[1])) r="6" data-tip="Your middle" {}
         }
     }
 }

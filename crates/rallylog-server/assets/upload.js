@@ -75,6 +75,7 @@
     const bar = element("progress", "");
     bar.max = 1;
     bar.value = 0;
+    bar.setAttribute("aria-label", `Uploading ${item.file.name}`);
     show(item, "Uploading ");
     item.state.append(bar);
 
@@ -112,6 +113,7 @@
       if (response.ok) {
         const page = new DOMParser().parseFromString(await response.text(), "text/html");
         $("games").replaceWith(page.getElementById("games"));
+        localTimes();
       }
     } catch {
       // The server is away for a moment. Try again below.

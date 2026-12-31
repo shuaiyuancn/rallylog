@@ -18,9 +18,11 @@ use crate::AppState;
 use crate::label::guess_at;
 use crate::movement::{self, Movement, Track};
 use crate::points::{self, Points};
-use crate::web::{AppError, corners_url, layout};
+use crate::ui::{Page, Tone, banner, crumbs, layout};
+use crate::web::{AppError, corners_url};
 
 const STYLE: MaudHtml = MaudHtml::from_already_escaped_const(include_str!("../assets/summary.css"));
+const SCRIPT: MaudHtml = MaudHtml::from_already_escaped_const(include_str!("../assets/summary.js"));
 
 /// A game to 21 cannot be won in fewer rallies.
 const FEWEST_RALLIES: usize = 21;
@@ -315,7 +317,7 @@ fn or_dash(value: Option<f64>, show: fn(f64) -> String) -> String {
     value.map_or_else(|| "-".to_owned(), show)
 }
 
-fn clock(s: f64) -> String {
+pub(crate) fn clock(s: f64) -> String {
     let total = s.max(0.0).round();
     format!("{:.0}:{:02.0}", (total / 60.0).floor(), total % 60.0)
 }
@@ -373,18 +375,17 @@ fn bar_chart(name: &str, width: f64, bars: &[Bar]) -> MaudHtml {
     let px = |v: f64| format!("{v:.1}");
 
     html! {
-        svg .chart viewBox=(format!("0 0 {width} {}", bottom + 22.0)) role="group" aria-label=(name) {
+        svg .chart .long[width > 600.0] viewBox=(format!("0 0 {width} {}", bottom + 22.0)) role="group" aria-label=(name) {
             @for line in (0..=4_u8).map(|i| f64::from(i) * step).filter(|v| *v <= top_value) {
                 line x1=(px(LEFT)) x2=(px(width)) y1=(px(y(line))) y2=(px(y(line))) {}
                 text x=(px(LEFT - 6.0)) y=(px(y(line) + 4.0)) text-anchor="end" { (line) }
             }
             @for (i, bar) in bars.iter().enumerate() {
                 @let x = LEFT + slot * number(i);
-                a .item href=(bar.url) aria-label=(bar.title) {
-                    title { (bar.title) }
+                a .item href=(bar.url) aria-label=(bar.title) data-tip=(bar.title) {
                     rect .hit x=(px(x)) y=(px(TOP)) width=(px(slot)) height=(px(HEIGHT)) {}
                     rect .bar .unchecked[bar.unchecked] x=(px(x + (slot - bar_width) / 2.0)) y=(px(y(bar.value)))
-                        width=(px(bar_width)) height=(px(bottom - y(bar.value))) rx="2" {}
+                    width=(px(bar_width)) height=(px(bottom - y(bar.value))) rx="2" {}
                 }
                 text x=(px(x + slot / 2.0)) y=(px(bottom + 16.0)) text-anchor="middle" { (bar.label) }
             }
@@ -395,8 +396,8 @@ fn bar_chart(name: &str, width: f64, bars: &[Bar]) -> MaudHtml {
 fn legend(unchecked: &str) -> MaudHtml {
     html! {
         p .legend {
-            span .key {} "Marked or confirmed"
-            span .key .unchecked {} (unchecked)
+            span { span .key {} "Marked or confirmed" }
+            span { span .key .unchecked {} (unchecked) }
         }
     }
 }
@@ -451,8 +452,13 @@ pub(crate) async fn session_page(
 
     let body = html! {
         style { (STYLE) }
-        p { a href=(format!("/games/{id}")) { "Back to " (game.title) } }
-        h2 { "Summary: " (game.title) }
+        (crumbs(&[("/", "Games"), (&format!("/games/{id}"), &game.title)], "Summary"))
+        div .head {
+            h1 { (game.title) }
+            @if game.proxy_path.is_some() {
+                a .button href=(format!("/games/{id}/review")) { "Mark rallies" }
+            }
+        }
         @if let Some(stats) = stats {
             (render_session(&game, &found, &stats))
             @if let Some(points) = &stats.points {
@@ -461,27 +467,35 @@ pub(crate) async fn session_page(
             @if let Some(movement) = &stats.movement {
                 (render_movement(movement, &stats))
             } @else if game.proxy_path.is_some() {
-                h3 { "Your movement" }
-                p {
-                    @if has_court {
-                        a href=(format!("/games/{id}/review")) { "Suggest rallies again" }
-                    } @else {
-                        a href=(corners_url(game.id)) { "Mark the court corners" }
+                section {
+                    h2 { "Your movement" }
+                    p {
+                        @if has_court {
+                            a href=(format!("/games/{id}/review")) { "Suggest rallies again" }
+                        } @else {
+                            a href=(corners_url(game.id)) { "Mark the court corners" }
+                        }
+                        " to see how far and how fast you moved."
                     }
-                    " to see how far and how fast you moved."
                 }
             }
-            h3 { "All rallies" }
-            div .wide { (rally_table(game.id, &found, &stats)) }
+            section {
+                h2 { "All rallies" }
+                div .sheet { (rally_table(game.id, &found, &stats)) }
+            }
+            script { (SCRIPT) }
         } @else {
-            p { "There are no rallies yet." }
-            @if game.proxy_path.is_some() {
-                p { a href=(format!("/games/{id}/review")) { "Mark rallies" } }
+            div .empty {
+                h2 { "There are no rallies yet" }
+                p { "Mark them by hand, or mark the court corners and let rallylog suggest them." }
+                @if game.proxy_path.is_some() {
+                    a .button .primary href=(format!("/games/{id}/review")) { "Mark rallies" }
+                }
             }
         }
     };
     Ok(Html(
-        layout(&format!("Summary: {}", game.title), &body).into_string(),
+        layout(&format!("Summary: {}", game.title), Page::Game, &body).into_string(),
     ))
 }
 
@@ -529,48 +543,58 @@ fn render_session(game: &Game, rallies: &[Rally], stats: &Stats) -> MaudHtml {
             }
         }
         @if stats.unchecked > 0 {
-            p .provisional {
+            (banner(Tone::Warning, &html! {
                 strong { "Provisional. " }
                 (stats.unchecked) " of " (count) " rallies are suggestions you have not checked. "
                 (HOW_GOOD) " "
                 a href=(format!("/games/{}/review", game.id.0)) { "Check them" }
-            }
+            }))
         }
-        dl .tiles {
-            @if let Some((label, score)) = stats.points.as_ref().map(Points::score) {
-                div { dt { (label) } dd { (score) } }
-            }
-            div { dt { "Rallies" } dd { (count) } }
-            div { dt { "Time in play" } dd { (clock(stats.play_s)) } }
-            div { dt { "Median rally" } dd { (seconds(stats.median_length_s)) } }
-            div {
-                dt { "Longest rally" }
-                dd {
-                    a href=(rally_url(game.id, &rallies[stats.longest])) {
-                        (seconds(stats.lengths[stats.longest]))
+        section {
+            dl .tiles {
+                @if let Some((label, score)) = stats.points.as_ref().map(Points::score) {
+                    div { dt { (label) } dd { (score) } }
+                }
+                div { dt { "Rallies" } dd { (count) } }
+                div { dt { "Time in play" } dd { (clock(stats.play_s)) } }
+                div { dt { "Median rally" } dd { (seconds(stats.median_length_s)) } }
+                div {
+                    dt { "Longest rally" }
+                    dd {
+                        a href=(rally_url(game.id, &rallies[stats.longest])) {
+                            (seconds(stats.lengths[stats.longest]))
+                        }
                     }
                 }
+                @if let Some(rest) = stats.median_rest_s {
+                    div { dt { "Median rest" } dd { (seconds(rest)) } }
+                }
             }
-            @if let Some(rest) = stats.median_rest_s {
-                div { dt { "Median rest" } dd { (seconds(rest)) } }
+            @if !sentences.is_empty() {
+                ul .findings { @for sentence in &sentences { li { (sentence) } } }
             }
         }
-        @if !sentences.is_empty() {
-            ul { @for sentence in &sentences { li { (sentence) } } }
+        section {
+            h2 { "Length of each rally, in seconds" }
+            p .note { "In the order they were played. Click a bar to watch the rally." }
+            div .sheet .pad {
+                (bar_chart("Length of each rally in seconds", 1040.0, &bars))
+                @if stats.unchecked > 0 { (legend("Not checked yet")) }
+            }
         }
-        h3 { "Length of each rally, in seconds" }
-        p .note { "In the order they were played. Click a bar to watch the rally." }
-        (bar_chart("Length of each rally in seconds", 860.0, &bars))
-        @if stats.unchecked > 0 { (legend("Not checked yet")) }
-        h3 { "Short and long rallies" }
-        table {
-            thead { tr { th { "Length" } th .n { "Rallies" } th .n { "Share" } } }
-            tbody {
-                @for (i, n) in stats.groups.iter().enumerate() {
-                    tr {
-                        td { (group_label(i)) }
-                        td .n { (n) }
-                        td .n { (format!("{:.0}%", 100.0 * number(*n) / number(count))) }
+        section {
+            h2 { "Short and long rallies" }
+            div .sheet {
+                table {
+                    thead { tr { th { "Length" } th .n { "Rallies" } th .n { "Share" } } }
+                    tbody {
+                        @for (i, n) in stats.groups.iter().enumerate() {
+                            tr {
+                                td { (group_label(i)) }
+                                td .n { (n) }
+                                td .n { (format!("{:.0}%", 100.0 * number(*n) / number(count))) }
+                            }
+                        }
                     }
                 }
             }
@@ -581,37 +605,39 @@ fn render_session(game: &Game, rallies: &[Rally], stats: &Stats) -> MaudHtml {
 fn render_movement(movement: &Movement, stats: &Stats) -> MaudHtml {
     let missing = movement.runs.iter().filter(|run| run.is_none()).count();
     html! {
-        h3 { "Your movement" }
-        p .note {
-            "During rallies only, from where your feet are in the picture. Distances are good for \
+        section {
+            h2 { "Your movement" }
+            p .note {
+                "During rallies only, from where your feet are in the picture. Distances are good for \
              comparing rallies and sessions, not exact."
-            @if missing > 0 {
-                " You were out of view too long in " (missing)
-                @if missing == 1 { " rally" } @else { " rallies" } ", not counted here."
-            }
-        }
-        dl .tiles {
-            div { dt { "Distance" } dd { (metres(movement.distance_m())) } }
-            div { dt { "Median speed" } dd { (or_dash(stats.median_speed(), speed)) } }
-            @if let Some(back) = stats.median_return_s() {
-                div { dt { "Back to your middle" } dd { (seconds(back)) } }
-            }
-        }
-        div .pair {
-            div {
-                (movement::heatmap(movement))
-                p .note { "The net is at the top. Darker means more time there." }
-            }
-            div {
-                (movement::zone_table(movement))
-                p .note {
-                    "The parts are thirds of the way from the baseline to the short service line. \
-                     Front includes everything nearer the net."
+                @if missing > 0 {
+                    " You were out of view too long in " (missing)
+                    @if missing == 1 { " rally" } @else { " rallies" } ", not counted here."
                 }
-                p .note {
-                    "The orange dot is your middle: where you were on average. The time back to it \
+            }
+            dl .tiles {
+                div { dt { "Distance" } dd { (metres(movement.distance_m())) } }
+                div { dt { "Median speed" } dd { (or_dash(stats.median_speed(), speed)) } }
+                @if let Some(back) = stats.median_return_s() {
+                    div { dt { "Back to your middle" } dd { (seconds(back)) } }
+                }
+            }
+            div .pair {
+                div .stack {
+                    div .sheet .pad { (movement::heatmap(movement)) }
+                    p .note { "The net is at the top. The stronger the colour, the more time there." }
+                }
+                div .stack {
+                    div .sheet { (movement::zone_table(movement)) }
+                    p .note {
+                        "The parts are thirds of the way from the baseline to the short service line. \
+                     Front includes everything nearer the net."
+                    }
+                    p .note {
+                        "The yellow dot is your middle: where you were on average. The time back to it \
                      counts from the farthest point of each move over 1.5 m away until you are \
                      within 75 cm again."
+                    }
                 }
             }
         }
@@ -622,7 +648,7 @@ fn rally_table(id: GameId, rallies: &[Rally], stats: &Stats) -> MaudHtml {
     let movement = stats.movement.as_ref();
     let run = |i: usize| movement.and_then(|m| m.runs[i]);
     html! {
-        table {
+        table .rallies {
             thead {
                 tr {
                     th .n { "Rally" } th .n { "Starts at" } th .n { "Length" } th .n { "Rest after" }
@@ -636,9 +662,9 @@ fn rally_table(id: GameId, rallies: &[Rally], stats: &Stats) -> MaudHtml {
             }
             tbody {
                 @for (i, rally) in rallies.iter().enumerate() {
-                    tr {
+                    tr .unchecked[rally.suggested] {
                         td .n {
-                            @if rally.suggested { "not checked " }
+                            @if rally.suggested { span .sub { "not checked " } }
                             a href=(rally_url(id, rally)) { (i + 1) }
                         }
                         td .n { (clock(rally.start_s)) }
@@ -740,11 +766,12 @@ pub(crate) async fn across_page(
     let is_chosen = |s: &Session| chosen.as_ref().is_none_or(|ids| ids.contains(&s.game.id.0));
     let body = html! {
         style { (STYLE) }
-        p { a href="/" { "Back to games" } }
-        h2 { "Across sessions" }
+        div .head { h1 { "Across sessions" } }
         (render_across(&sessions, unmarked, &is_chosen))
     };
-    Ok(Html(layout("Across sessions", &body).into_string()))
+    Ok(Html(
+        layout("Across sessions", Page::Across, &body).into_string(),
+    ))
 }
 
 fn render_across(
@@ -753,7 +780,13 @@ fn render_across(
     is_chosen: &dyn Fn(&Session) -> bool,
 ) -> MaudHtml {
     if sessions.is_empty() {
-        return html! { p { "No session has rallies yet." } };
+        return html! {
+            div .empty {
+                h2 { "No session has rallies yet" }
+                p { "Once a game has rallies, it is compared with the others here." }
+                a .button .primary href="/" { "Go to games" }
+            }
+        };
     }
     let shown: Vec<&Session> = sessions.iter().filter(|s| is_chosen(s)).collect();
     let unchecked: usize = shown.iter().map(|s| s.stats.unchecked).sum();
@@ -771,6 +804,45 @@ fn render_across(
         .filter(|s| !s.stats.incomplete())
         .collect();
     let sentences = across_sentences(&full);
+    html! {
+        p .note {
+            "In the order the videos were uploaded."
+            @if unmarked > 0 {
+                " Not included: " (unmarked) @if unmarked == 1 { " session" } @else { " sessions" }
+                " without rallies."
+            }
+        }
+        @if unchecked > 0 {
+            (banner(Tone::Warning, &html! {
+                strong { "Provisional. " }
+                (unchecked) " of " (rallies) " rallies are suggestions you have not checked. " (HOW_GOOD)
+                @if !checked.is_empty() {
+                    " " a href=(format!("/summary?{}", checked.join("&"))) { "Show only fully checked sessions" }
+                }
+            }))
+        }
+        section {
+            dl .tiles {
+                div { dt { "Sessions" } dd { (shown.len()) } }
+                div { dt { "Rallies" } dd { (rallies) } }
+                div { dt { "Time in play" } dd { (clock(play_s)) } }
+            }
+            @if !sentences.is_empty() {
+                ul .findings { @for sentence in &sentences { li { (sentence) } } }
+            }
+            @if full.len() < FEWEST_EARLIER + 1 {
+                p .note { "Once " (FEWEST_EARLIER + 1) " sessions have at least " (FEWEST_RALLIES) " rallies each, the latest is compared with the earlier ones." }
+            }
+        }
+        (across_charts(sessions, is_chosen))
+        (points::render_across(&shown.iter().filter_map(|s| s.stats.points.as_ref()).collect::<Vec<_>>()))
+        (session_table(sessions, is_chosen))
+        script { (SCRIPT) }
+    }
+}
+
+/// One bar for each session, in one chart for each measure.
+fn across_charts(sessions: &[Session], is_chosen: &dyn Fn(&Session) -> bool) -> MaudHtml {
     let bars = |value: fn(&Stats) -> Option<f64>, show: fn(f64) -> String| -> Vec<Bar> {
         sessions
             .iter()
@@ -788,108 +860,86 @@ fn render_across(
             })
             .collect()
     };
+    let any = |has: fn(&Stats) -> bool| sessions.iter().any(|s| is_chosen(s) && has(&s.stats));
 
     html! {
-        p .note {
-            "In the order the videos were uploaded."
-            @if unmarked > 0 {
-                " Not included: " (unmarked) @if unmarked == 1 { " session" } @else { " sessions" }
-                " without rallies."
-            }
-        }
-        @if unchecked > 0 {
-            p .provisional {
-                strong { "Provisional. " }
-                (unchecked) " of " (rallies) " rallies are suggestions you have not checked. " (HOW_GOOD)
-                @if !checked.is_empty() {
-                    " " a href=(format!("/summary?{}", checked.join("&"))) { "Show only fully checked sessions" }
+        section {
+            h2 { "From session to session" }
+            div .pair {
+                div .sheet .pad .stack {
+                    h3 { "Median rally, in seconds" }
+                    (bar_chart("Median rally in seconds, by session", 420.0, &bars(|s| Some(s.median_length_s), seconds)))
+                }
+                div .sheet .pad .stack {
+                    h3 { "Median rest, in seconds" }
+                    (bar_chart("Median rest in seconds, by session", 420.0, &bars(|s| s.median_rest_s, seconds)))
+                }
+                @if any(|s| s.won_percent().is_some()) {
+                    div .sheet .pad .stack {
+                        h3 { "Points won, in percent" }
+                        (bar_chart("Points won in percent, by session", 420.0, &bars(Stats::won_percent, percent)))
+                    }
+                }
+                @if any(|s| s.movement.is_some()) {
+                    div .sheet .pad .stack {
+                        h3 { "Median speed in rallies, in m/s" }
+                        (bar_chart("Median speed in metres a second, by session", 420.0, &bars(Stats::median_speed, speed)))
+                    }
+                    div .sheet .pad .stack {
+                        h3 { "Time back to your middle, in seconds" }
+                        (bar_chart("Median time back to the middle in seconds, by session", 420.0, &bars(Stats::median_return_s, seconds)))
+                    }
                 }
             }
+            @if any(|s| s.unchecked > 0) { (legend("Not fully checked yet")) }
         }
-        dl .tiles {
-            div { dt { "Sessions" } dd { (shown.len()) } }
-            div { dt { "Rallies" } dd { (rallies) } }
-            div { dt { "Time in play" } dd { (clock(play_s)) } }
-        }
-        @if !sentences.is_empty() {
-            ul { @for sentence in &sentences { li { (sentence) } } }
-        }
-        @if full.len() < FEWEST_EARLIER + 1 {
-            p .note { "Once " (FEWEST_EARLIER + 1) " sessions have at least " (FEWEST_RALLIES) " rallies each, the latest is compared with the earlier ones." }
-        }
-        div .pair {
-            div {
-                h3 { "Median rally, in seconds" }
-                (bar_chart("Median rally in seconds, by session", 420.0, &bars(|s| Some(s.median_length_s), seconds)))
-            }
-            div {
-                h3 { "Median rest, in seconds" }
-                (bar_chart("Median rest in seconds, by session", 420.0, &bars(|s| s.median_rest_s, seconds)))
-            }
-            @if shown.iter().any(|s| s.stats.won_percent().is_some()) {
-                div {
-                    h3 { "Points won, in percent" }
-                    (bar_chart("Points won in percent, by session", 420.0, &bars(Stats::won_percent, percent)))
-                }
-            }
-            @if shown.iter().any(|s| s.stats.movement.is_some()) {
-                div {
-                    h3 { "Median speed in rallies, in m/s" }
-                    (bar_chart("Median speed in metres a second, by session", 420.0, &bars(Stats::median_speed, speed)))
-                }
-                div {
-                    h3 { "Time back to your middle, in seconds" }
-                    (bar_chart("Median time back to the middle in seconds, by session", 420.0, &bars(Stats::median_return_s, seconds)))
-                }
-            }
-        }
-        @if unchecked > 0 { (legend("Not fully checked yet")) }
-        (points::render_across(&shown.iter().filter_map(|s| s.stats.points.as_ref()).collect::<Vec<_>>()))
-        (session_table(sessions, is_chosen))
     }
 }
 
 fn session_table(sessions: &[Session], is_chosen: &dyn Fn(&Session) -> bool) -> MaudHtml {
     html! {
-        form method="get" action="/summary" style="max-width: none" {
-            div .wide {
-                table {
-                    thead {
-                        tr {
-                            th { "Include" } th .n { "No." } th { "Session" } th .n { "Rallies" }
-                            th .n { "To check" } th .n { "Score" } th .n { "Points won" } th .n { "In play" } th .n { "Median rally" } th .n { "Longest" } th .n { "Median rest" }
-                            th .n { "Distance" } th .n { "Median speed" } th .n { "Back to middle" }
-                        }
-                    }
-                    tbody {
-                        @for (i, s) in sessions.iter().enumerate() {
+        section {
+            h2 { "All sessions" }
+            form .stack method="get" action="/summary" {
+                div .sheet {
+                    table {
+                        thead {
                             tr {
-                                td {
-                                    input type="checkbox" name="game" value=(s.game.id.0)
+                                th { "Include" } th .n { "No." } th { "Session" } th .n { "Rallies" }
+                                th .n { "To check" } th .n { "Score" } th .n { "Points won" } th .n { "In play" } th .n { "Median rally" } th .n { "Longest" } th .n { "Median rest" }
+                                th .n { "Distance" } th .n { "Median speed" } th .n { "Back to middle" }
+                            }
+                        }
+                        tbody {
+                            @for (i, s) in sessions.iter().enumerate() {
+                                tr {
+                                    td {
+                                        input type="checkbox" name="game" value=(s.game.id.0)
                                         checked[is_chosen(s)] aria-label=(format!("Include {}", s.game.title));
+                                    }
+                                    td .n { (i + 1) }
+                                    td {
+                                        a href=(format!("/games/{}/summary", s.game.id.0)) { (s.game.title) }
+                                        @if s.stats.incomplete() { span .sub { " (some rallies may be missing)" } }
+                                    }
+                                    td .n { (s.stats.lengths.len()) }
+                                    td .n { (s.stats.unchecked) }
+                                    td .n { (s.stats.points.as_ref().map_or_else(|| "-".to_owned(), |p| p.score().1)) }
+                                    td .n { (or_dash(s.stats.won_percent(), percent)) }
+                                    td .n { (clock(s.stats.play_s)) }
+                                    td .n { (seconds(s.stats.median_length_s)) }
+                                    td .n { (seconds(s.stats.lengths[s.stats.longest])) }
+                                    td .n { (or_dash(s.stats.median_rest_s, seconds)) }
+                                    td .n { (or_dash(s.stats.movement.as_ref().map(Movement::distance_m), metres)) }
+                                    td .n { (or_dash(s.stats.median_speed(), speed)) }
+                                    td .n { (or_dash(s.stats.median_return_s(), seconds)) }
                                 }
-                                td .n { (i + 1) }
-                                td {
-                                    a href=(format!("/games/{}/summary", s.game.id.0)) { (s.game.title) }
-                                    @if s.stats.incomplete() { " (some rallies may be missing)" }
-                                }
-                                td .n { (s.stats.lengths.len()) }
-                                td .n { (s.stats.unchecked) }
-                                td .n { (s.stats.points.as_ref().map_or_else(|| "-".to_owned(), |p| p.score().1)) }
-                                td .n { (or_dash(s.stats.won_percent(), percent)) }
-                                td .n { (clock(s.stats.play_s)) }
-                                td .n { (seconds(s.stats.median_length_s)) }
-                                td .n { (seconds(s.stats.lengths[s.stats.longest])) }
-                                td .n { (or_dash(s.stats.median_rest_s, seconds)) }
-                                td .n { (or_dash(s.stats.movement.as_ref().map(Movement::distance_m), metres)) }
-                                td .n { (or_dash(s.stats.median_speed(), speed)) }
-                                td .n { (or_dash(s.stats.median_return_s(), seconds)) }
                             }
                         }
                     }
                 }
+                div { button type="submit" { "Show only the ticked sessions" } }
             }
-            div { button type="submit" { "Show only the ticked sessions" } }
         }
     }
 }

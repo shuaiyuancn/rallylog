@@ -10,6 +10,7 @@ use rallylog_score::{GameScore, ScoredRally, Seen, Stance, follow, is_over};
 
 use crate::movement::{self, Movement, Place};
 use crate::summary::{LENGTH_GROUPS, Rally, group_label, percent};
+use crate::ui::{Tone, banner};
 
 /// The centre line, and how far from it a server and a receiver differ.
 const CENTRE_M: f64 = 3.02;
@@ -179,11 +180,11 @@ impl Points {
             td { (match scored.server { Side::Near => "You", Side::Far => "Opponent" }) }
             td {
                 (match scored.outcome {
-                    Outcome::Won => "Won",
-                    Outcome::Lost => "Lost",
-                    Outcome::Let => "Replayed",
-                    Outcome::Unknown => "?",
-                })
+                        Outcome::Won => "Won",
+                        Outcome::Lost => "Lost",
+                        Outcome::Let => "Replayed",
+                        Outcome::Unknown => "?",
+                    })
                 @if let Some(ending) = point.ending {
                     @if ending != Ending::Let { ": " (name(ending)) @if point.guessed { " (Gemini)" } }
                 }
@@ -336,7 +337,7 @@ fn endings_table(games: &[&Points], url: Option<GameId>) -> MaudHtml {
                 thead { tr { th { (heading) } th .n { "Points" } } }
                 tbody {
                     @for (ending, n) in rows { tr { td { (capital(name(*ending))) } td .n { (n) } } }
-                    tr { td { "Tagged in all" } td .n { (total) } }
+                    tr .total { td { "Tagged in all" } td .n { (total) } }
                 }
             }
         }
@@ -351,8 +352,8 @@ fn endings_table(games: &[&Points], url: Option<GameId>) -> MaudHtml {
             p .note { (guessed) " of these are Gemini's answers, which you have not checked." }
         }
         div .pair {
-            div { (block(Outcome::Lost, "How you lost points")) }
-            div { (block(Outcome::Won, "How you won points")) }
+            div .sheet { (block(Outcome::Lost, "How you lost points")) }
+            div .sheet { (block(Outcome::Won, "How you won points")) }
         }
     }
 }
@@ -375,12 +376,12 @@ fn tables(games: &[&Points]) -> MaudHtml {
         .collect();
     html! {
         @if !weak.is_empty() {
-            p { "Where you did worst:" }
-            ul { @for sentence in &weak { li { (sentence) } } }
+            h3 { "Where you did worst" }
+            ul .findings { @for sentence in &weak { li { (sentence) } } }
         }
         div .pair {
-            div { (table("Serve", &serve)) (table("Length of the rally", &length)) }
-            div { (table("Where you were at the end", &part)) }
+            div .stack { div .sheet { (table("Serve", &serve)) } div .sheet { (table("Length of the rally", &length)) } }
+            div .sheet { (table("Where you were at the end", &part)) }
         }
     }
 }
@@ -390,28 +391,30 @@ pub(crate) fn render(points: &Points, id: GameId) -> MaudHtml {
     let gaps = points.list.iter().filter(|p| p.scored.gap_after).count();
     let games = [points];
     html! {
-        h3 { "Points won and lost" }
-        @if points.reliable() {
-            p .note {
-                "Whoever serves next won the rally. The server is worked out from where you stand, \
+        section {
+            h2 { "Points won and lost" }
+            @if points.reliable() {
+                p .note {
+                    "Whoever serves next won the rally. The server is worked out from where you stand, \
                  and the score rules check it."
-                @if unsure > 0 {
-                    " " (unsure) @if unsure == 1 { " rally is" } @else { " rallies are" }
-                    " marked unsure in the table below. Tagging how a rally ended settles it."
+                    @if unsure > 0 {
+                        " " (unsure) @if unsure == 1 { " rally is" } @else { " rallies are" }
+                        " marked unsure in the table below. Tagging how a rally ended settles it."
+                    }
+                    @if gaps > 0 {
+                        " The score only adds up with " (gaps) " more "
+                        @if gaps == 1 { "rally" } @else { "rallies" } ", so one may be missing."
+                    }
                 }
-                @if gaps > 0 {
-                    " The score only adds up with " (gaps) " more "
-                    @if gaps == 1 { "rally" } @else { "rallies" } ", so one may be missing."
-                }
+                (tables(&games))
+            } @else {
+                (banner(Tone::Warning, &html! {
+                    "The serves do not add up to a score, so who won each rally is unclear. "
+                    "Tagging how rallies ended settles it."
+                }))
             }
-            (tables(&games))
-        } @else {
-            p .provisional {
-                "The serves do not add up to a score, so who won each rally is unclear. "
-                "Tagging how rallies ended settles it."
-            }
+            (endings_table(&games, Some(id)))
         }
-        (endings_table(&games, Some(id)))
     }
 }
 
@@ -422,9 +425,11 @@ pub(crate) fn render_across(sessions: &[&Points]) -> MaudHtml {
         return html! {};
     }
     html! {
-        h3 { "Points won and lost" }
-        (tables(&games))
-        (endings_table(sessions, None))
+        section {
+            h2 { "Points won and lost" }
+            (tables(&games))
+            (endings_table(sessions, None))
+        }
     }
 }
 

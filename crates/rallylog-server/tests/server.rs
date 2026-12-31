@@ -247,7 +247,7 @@ async fn worker_marks_job_done_and_sets_media_paths() {
     let html = response_text(detail_resp).await;
     assert!(html.contains("Club match"));
     assert!(html.contains("done"));
-    assert!(html.contains("123.4s"));
+    assert!(html.contains("2:03"));
 }
 
 #[tokio::test]
@@ -629,7 +629,7 @@ async fn rallies_are_found_without_asking() {
     upload("By hand", "A2", false).await;
     upload("Second", "A3", true).await;
     upload("Elsewhere", "B1", true).await;
-    let asks = |index: &str| index.matches("mark the court corners").count();
+    let asks = |index: &str| index.matches("Mark the court corners").count();
     // The game marked by hand says so too, or nobody would know.
     let index = page("/").await;
     assert_eq!(asks(&index), 4);
@@ -857,4 +857,22 @@ async fn a_model_is_asked_only_when_the_user_wants_it() {
             .contains("Gemini has answered for 1 rally")
     );
     assert!(!page(&app, "/games/1").await.contains("short clip"));
+}
+
+#[tokio::test]
+async fn pages_bring_their_own_font_and_icon() {
+    let (_dir, state) = test_state(Arc::new(FakeIngest::succeeding(60.0)));
+    let app = build_router(state);
+    let (_, page) = text_at(&app, "/").await;
+    for (path, kind) in [
+        ("/assets/figtree-latin.woff2", "font/woff2"),
+        ("/assets/figtree-latin-ext.woff2", "font/woff2"),
+        ("/assets/icon.svg", "image/svg+xml"),
+    ] {
+        assert!(page.contains(path), "{path}");
+        let resp = app.clone().oneshot(get_request(path)).await.expect("get");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()[header::CONTENT_TYPE], kind);
+    }
+    assert!(!page.contains("https://"));
 }
