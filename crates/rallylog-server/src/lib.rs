@@ -6,6 +6,7 @@ mod points;
 mod review;
 mod suggest;
 mod summary;
+mod ui;
 mod view;
 pub mod web;
 pub mod worker;

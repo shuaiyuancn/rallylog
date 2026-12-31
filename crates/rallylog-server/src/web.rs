@@ -9,7 +9,7 @@ use axum::extract::{DefaultBodyLimit, Form, Multipart, Path as AxumPath, State};
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post, put};
-use maud::{DOCTYPE, Html as MaudHtml, html};
+use maud::{Html as MaudHtml, html};
 use rallylog_core::{Game, GameId, Job, JobKind, JobStatus, Store, StoreError};
 use serde::Deserialize;
 use tokio::io::AsyncWriteExt;
@@ -17,7 +17,8 @@ use tracing::error;
 
 use crate::export::Export;
 use crate::label::Labels;
-use crate::{AppState, export, label, review, suggest, summary};
+use crate::ui::{Page, Tone, banner, crumbs, duration, layout, time, timeline};
+use crate::{AppState, export, label, review, suggest, summary, ui};
 
 const UPLOAD_STYLE: MaudHtml =
     MaudHtml::from_already_escaped_const(include_str!("../assets/upload.css"));
@@ -50,6 +51,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/games/{id}/labels", post(label::start).get(label::list))
         .route("/games/{id}/export/times.json", get(export::rally_times))
         .route("/games/{id}/export/{name}", get(export::download))
+        .route("/assets/icon.svg", get(ui::icon))
+        .route("/assets/figtree-latin.woff2", get(ui::font_latin))
+        .route("/assets/figtree-latin-ext.woff2", get(ui::font_latin_ext))
         .route("/healthz", get(healthz))
         .with_state(state)
 }
@@ -118,7 +122,7 @@ struct GameSummary {
     last_job: Option<(JobKind, JobStatus)>,
     /// The video is ready, but nobody has said where the court is.
     needs_court: bool,
-    marked: usize,
+    rallies: Vec<summary::Rally>,
     unchecked: usize,
 }
 
@@ -140,7 +144,7 @@ async fn index(State(state): State<AppState>) -> Result<Html<String>, AppError> 
                     .rfind(|j| j.kind != JobKind::Export)
                     .map(|j| (j.kind, j.status)),
                 needs_court,
-                marked: rallies.len() - unchecked,
+                rallies,
                 unchecked,
             });
         }
@@ -452,34 +456,6 @@ fn sanitize_extension(file_name: &str) -> String {
     ext.unwrap_or_else(|| "bin".to_owned())
 }
 
-pub(crate) fn layout(title: &str, body: &MaudHtml) -> MaudHtml {
-    html! {
-        (DOCTYPE)
-        html lang="en" {
-            head {
-                meta charset="utf-8";
-                meta name="viewport" content="width=device-width, initial-scale=1";
-                title { (title) " - rallylog" }
-                style {
-                    "body { font-family: system-ui, sans-serif; max-width: 900px; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; }"
-                    "table { border-collapse: collapse; width: 100%; margin-top: 1rem; }"
-                    "th, td { border: 1px solid #ddd; padding: 0.5rem; text-align: left; }"
-                    "th { background: #f5f5f5; }"
-                    "form { display: grid; gap: 0.75rem; max-width: 480px; margin-bottom: 2rem; }"
-                    ".notice { padding: 0.6rem 0.8rem; border-left: 4px solid #a86a00; background: #fdf3e0; }"
-                    ".error { color: #b00020; font-family: monospace; white-space: pre-wrap; }"
-                }
-            }
-            body {
-                header {
-                    h1 { a href="/" { "rallylog" } }
-                }
-                main { (body) }
-            }
-        }
-    }
-}
-
 const WHY_CORNERS: &str = "Without them rallylog cannot find rallies or measure your movement.";
 
 fn is_busy(game: &GameSummary) -> bool {
@@ -494,6 +470,7 @@ fn is_busy(game: &GameSummary) -> bool {
 fn status_text(last_job: Option<(JobKind, JobStatus)>) -> String {
     match last_job {
         None => "none".to_owned(),
+        Some((JobKind::Ingest, JobStatus::Running)) => "preparing the video".to_owned(),
         Some((JobKind::Detect, JobStatus::Queued | JobStatus::Running)) => {
             "finding rallies".to_owned()
         }
@@ -509,19 +486,93 @@ fn render_missing_corners(games: &[GameSummary]) -> MaudHtml {
         .filter(|entry| entry.needs_court && !is_busy(entry))
         .map(|entry| &entry.game)
         .collect();
+    if missing.is_empty() {
+        return html! {};
+    }
+    banner(
+        Tone::Warning,
+        &html! {
+            strong {
+                (missing.len())
+                @if missing.len() == 1 { " game has" } @else { " games have" }
+                " no court corners: "
+            }
+            @for (i, game) in missing.iter().enumerate() {
+                @if i > 0 { ", " }
+                a href=(corners_url(game.id)) { (game.title) }
+            }
+            ". " (WHY_CORNERS)
+        },
+    )
+}
+
+fn render_upload() -> MaudHtml {
     html! {
-        @if !missing.is_empty() {
-            p .notice {
-                strong {
-                    (missing.len())
-                    @if missing.len() == 1 { " game has" } @else { " games have" }
-                    " no court corners: "
+        section {
+            h2 { "Add session videos" }
+            div #drop {
+                svg .icon viewBox="0 0 16 16" aria-hidden="true" {
+                    path d="M8 10.5v-8M4.75 5.5 8 2.25 11.25 5.5M2.25 10.5v2a1.25 1.25 0 0 0 1.25 1.25h9a1.25 1.25 0 0 0 1.25-1.25v-2" {}
                 }
-                @for (i, game) in missing.iter().enumerate() {
-                    @if i > 0 { ", " }
-                    a href=(corners_url(game.id)) { (game.title) }
+                p { "Drop videos here, one per game. They upload right away." }
+                div {
+                    input #files .hide type="file" accept="video/*" multiple;
+                    label .button for="files" { "Choose videos" }
                 }
-                ". " (WHY_CORNERS)
+                label .check {
+                    input #find type="checkbox" checked;
+                    span {
+                        "Find rallies automatically. "
+                        span .note { "Untick this for games you want to mark by hand first." }
+                    }
+                }
+            }
+            noscript { p { "Uploading needs JavaScript." } }
+            ul #uploads aria-live="polite" {}
+        }
+    }
+}
+
+fn render_row(entry: &GameSummary) -> MaudHtml {
+    let url = format!("/games/{}", entry.game.id.0);
+    let count = entry.rallies.len();
+    let failed = matches!(entry.last_job, Some((_, JobStatus::Failed)));
+    let status = status_text(entry.last_job);
+    html! {
+        tr {
+            td .title {
+                a href=(url) data-title=(entry.game.title) { (entry.game.title) }
+                span .sub { (time(&entry.game.created_at)) }
+            }
+            td {
+                @if is_busy(entry) {
+                    span .busy { span .status { (status) } }
+                } @else if failed {
+                    span .badge { span .status { (status) } }
+                } @else if entry.needs_court {
+                    a href=(corners_url(entry.game.id)) { "Mark the court corners" }
+                } @else {
+                    span .status .quiet { (status) }
+                }
+                @if failed && entry.needs_court {
+                    " " a href=(corners_url(entry.game.id)) { "Mark the court corners" }
+                }
+            }
+            td .n .quiet .none[entry.game.duration_s.is_none()] { (duration(entry.game.duration_s)) }
+            td .where {
+                @if let Some(length) = entry.game.duration_s && count > 0 {
+                    (timeline(&entry.rallies, length))
+                }
+            }
+            td .none[count == 0] {
+                @if count > 0 {
+                    a href=(format!("{url}/summary")) { "Summary of " (count) }
+                    @if entry.unchecked > 0 {
+                        ", " a href=(format!("{url}/review")) { (entry.unchecked) " to check" }
+                    }
+                } @else {
+                    span .quiet { "None yet" }
+                }
             }
         }
     }
@@ -532,74 +583,32 @@ fn render_index(games: &[GameSummary]) -> MaudHtml {
     let busy = games.iter().any(is_busy);
     layout(
         "Games",
+        Page::Games,
         &html! {
             style { (UPLOAD_STYLE) }
-            section {
-                h2 { "Add session videos" }
-                div #drop {
-                    p { "Drop one or more videos here, one per game. They upload right away." }
-                    label { "Or choose them: " input #files type="file" accept="video/*" multiple; }
-                    p {
-                        label {
-                            input #find type="checkbox" checked;
-                            " Find rallies automatically. Untick this for games you want to mark by hand first."
-                        }
-                    }
-                }
-                noscript { p { "Uploading needs JavaScript." } }
-                ul #uploads aria-live="polite" {}
-            }
+            h1 .hide { "Games" }
+            (render_upload())
             section #games data-busy[busy] {
                 h2 { "Games" }
                 @if games.is_empty() {
-                    p { "No games uploaded yet." }
+                    div .empty {
+                        h3 { "No games uploaded yet" }
+                        p { "Add a video above. rallylog makes a small copy to mark and measure rallies in." }
+                    }
                 } @else {
-                    p { a href="/summary" { "Summary across sessions" } }
                     (render_missing_corners(games))
-                    table {
-                        thead {
-                            tr {
-                                th { "Title" }
-                                th { "Status" }
-                                th { "Duration" }
-                                th { "Rallies" }
-                                th { "Created" }
-                            }
-                        }
-                        tbody {
-                            @for entry in games {
-                                @let url = format!("/games/{}", entry.game.id.0);
+                    div .sheet {
+                        table .games {
+                            thead {
                                 tr {
-                                    td {
-                                        a href=(url) data-title=(entry.game.title) { (entry.game.title) }
-                                    }
-                                    td {
-                                        (status_text(entry.last_job))
-                                        @if entry.needs_court && !is_busy(entry) {
-                                            ", " a href=(corners_url(entry.game.id)) { "mark the court corners" }
-                                        }
-                                    }
-                                    td {
-                                        @if let Some(dur) = entry.game.duration_s {
-                                            (format!("{dur:.1}s"))
-                                        } @else {
-                                            "-"
-                                        }
-                                    }
-                                    td {
-                                        @if entry.marked + entry.unchecked > 0 {
-                                            a href=(format!("{url}/summary")) { "Summary" }
-                                            " of " (entry.marked + entry.unchecked)
-                                            @if entry.unchecked > 0 {
-                                                ", " a href=(format!("{url}/review")) { (entry.unchecked) " to check" }
-                                            }
-                                        } @else {
-                                            "0"
-                                        }
-                                    }
-                                    td { (entry.game.created_at) }
+                                    th { "Game" }
+                                    th { "Status" }
+                                    th .n { "Duration" }
+                                    th { "When rallies were played" }
+                                    th { "Rallies" }
                                 }
                             }
+                            tbody { @for entry in games { (render_row(entry)) } }
                         }
                     }
                 }
@@ -607,6 +616,106 @@ fn render_index(games: &[GameSummary]) -> MaudHtml {
             script { (UPLOAD_SCRIPT) }
         },
     )
+}
+
+/// What stands between the user and a video to mark.
+fn render_waiting(jobs: &[Job]) -> MaudHtml {
+    match jobs.iter().rfind(|job| job.kind == JobKind::Ingest) {
+        Some(job) if job.status == JobStatus::Failed => banner(
+            Tone::Failed,
+            &html! {
+                strong { "The video could not be prepared" }
+                @if let Some(error) = &job.error { p .error { (error) } }
+                p { "Check that the file plays on your computer, then upload it again." }
+            },
+        ),
+        _ => banner(
+            Tone::Info,
+            &html! {
+                strong { "The video is being prepared. " }
+                "Load the page again in a while to mark its rallies."
+            },
+        ),
+    }
+}
+
+fn render_details(game: &Game) -> MaudHtml {
+    html! {
+        section {
+            h2 { "Details" }
+            div .sheet .pad .stack {
+                form method="post" action=(format!("/games/{}/title", game.id.0)) {
+                    label for="title" { "Title" }
+                    div .row .rename {
+                        input #title type="text" name="title" value=(game.title) required;
+                        button type="submit" { "Rename" }
+                    }
+                }
+                dl .meta {
+                    dt { "Added" }
+                    dd { (time(&game.created_at)) }
+                    dt { "Duration" }
+                    dd { (duration(game.duration_s)) }
+                    dt { "Uploaded file" }
+                    dd { code { (game.original_path) } }
+                    dt { "Small copy" }
+                    dd {
+                        @if let Some(proxy) = &game.proxy_path { code { (proxy) } } @else { "-" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn job_name(kind: JobKind) -> &'static str {
+    match kind {
+        JobKind::Ingest => "Prepare the video",
+        JobKind::Detect => "Find rallies",
+        JobKind::Export => "Make the files",
+        JobKind::Label => "Ask Gemini",
+    }
+}
+
+fn render_jobs(jobs: &[Job]) -> MaudHtml {
+    html! {
+        section {
+            h2 { "Jobs" }
+            @if jobs.is_empty() {
+                p .note { "No jobs." }
+            } @else {
+                div .sheet {
+                    table {
+                        thead {
+                            tr { th { "Job" } th { "Status" } th { "Error" } th { "Updated" } }
+                        }
+                        tbody {
+                            @for job in jobs {
+                                tr {
+                                    td { (job_name(job.kind)) }
+                                    td {
+                                        @match job.status {
+                                            JobStatus::Failed => span .badge { span .status { (job.status.as_str()) } },
+                                            JobStatus::Running => span .busy { span .status { (job.status.as_str()) } },
+                                            _ => span .status { (job.status.as_str()) },
+                                        }
+                                    }
+                                    td {
+                                        @if let Some(err) = &job.error {
+                                            span .error { (err) }
+                                        } @else {
+                                            "-"
+                                        }
+                                    }
+                                    td { (time(&job.updated_at)) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn render_game(
@@ -618,92 +727,33 @@ fn render_game(
 ) -> MaudHtml {
     layout(
         &game.title,
+        Page::Game,
         &html! {
-            p { a href="/" { "Back to games" } }
-            h2 { (game.title) }
-            @if game.proxy_path.is_some() {
-                p {
-                    a href=(format!("/games/{}/review", game.id.0)) { "Mark rallies" }
-                    " · "
-                    a href=(format!("/games/{}/summary", game.id.0)) { "Summary" }
+            (crumbs(&[("/", "Games")], &game.title))
+            div .head {
+                h1 { (game.title) }
+                @if game.proxy_path.is_some() {
+                    div .row {
+                        a .button href=(format!("/games/{}/summary", game.id.0)) { "Summary" }
+                        a .button .primary href=(format!("/games/{}/review", game.id.0)) { "Mark rallies" }
+                    }
                 }
+            }
+            @if game.proxy_path.is_some() {
                 @if needs_court {
-                    p .notice {
+                    (banner(Tone::Warning, &html! {
                         strong { "This game has no court corners. " }
                         (WHY_CORNERS) " "
                         a href=(corners_url(game.id)) { "Mark the court corners" }
-                    }
+                    }))
                 }
                 (export.render(game))
                 @if let Some(labels) = labels { (labels.render(game.id)) }
+            } @else {
+                (render_waiting(jobs))
             }
-            form method="post" action=(format!("/games/{}/title", game.id.0)) {
-                label {
-                    "Title"
-                    br;
-                    input type="text" name="title" value=(game.title) required;
-                }
-                div { button type="submit" { "Rename" } }
-            }
-            dl {
-                dt { "ID" }
-                dd { (game.id.0) }
-                dt { "Created" }
-                dd { (game.created_at) }
-                dt { "Duration" }
-                dd {
-                    @if let Some(dur) = game.duration_s {
-                        (format!("{dur:.1}s"))
-                    } @else {
-                        "Pending"
-                    }
-                }
-                dt { "Original" }
-                dd { code { (game.original_path) } }
-                dt { "Proxy" }
-                dd {
-                    @if let Some(proxy) = &game.proxy_path {
-                        code { (proxy) }
-                    } @else {
-                        "-"
-                    }
-                }
-            }
-            section {
-                h3 { "Jobs" }
-                @if jobs.is_empty() {
-                    p { "No jobs." }
-                } @else {
-                    table {
-                        thead {
-                            tr {
-                                th { "ID" }
-                                th { "Kind" }
-                                th { "Status" }
-                                th { "Error" }
-                                th { "Updated" }
-                            }
-                        }
-                        tbody {
-                            @for job in jobs {
-                                tr {
-                                    td { (job.id.0) }
-                                    td { (job.kind.as_str()) }
-                                    td { (job.status.as_str()) }
-                                    td {
-                                        @if let Some(err) = &job.error {
-                                            span class="error" { (err) }
-                                        } @else {
-                                            "-"
-                                        }
-                                    }
-                                    td { (job.updated_at) }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            (render_details(game))
+            (render_jobs(jobs))
         },
     )
 }
@@ -711,10 +761,13 @@ fn render_game(
 fn render_error(heading: &str, message: &str) -> MaudHtml {
     layout(
         heading,
+        Page::Game,
         &html! {
-            h2 { (heading) }
-            p { (message) }
-            p { a href="/" { "Back to games" } }
+            div .empty {
+                h1 { (heading) }
+                p { (message) }
+                a .button .primary href="/" { "Go to games" }
+            }
         },
     )
 }

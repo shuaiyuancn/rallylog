@@ -13,7 +13,8 @@ use tower::ServiceExt;
 use tower_http::services::ServeFile;
 
 use crate::AppState;
-use crate::web::{AppError, layout};
+use crate::ui::{Page, crumbs, layout};
+use crate::web::AppError;
 
 const STYLE: MaudHtml = MaudHtml::from_already_escaped_const(include_str!("../assets/review.css"));
 const SCRIPT: MaudHtml = MaudHtml::from_already_escaped_const(include_str!("../assets/review.js"));
@@ -205,32 +206,119 @@ fn button(action: &str, label: &str, key: &str) -> MaudHtml {
     html! { button type="button" data-action=(action) { (label) " " kbd { (key) } } }
 }
 
-fn ending_buttons() -> MaudHtml {
+fn main_button(action: &str, label: &str, key: &str) -> MaudHtml {
+    html! { button .primary type="button" data-action=(action) { (label) " " kbd { (key) } } }
+}
+
+fn marking_controls() -> MaudHtml {
     html! {
         div .controls {
-            span { "You won it:" }
-            (button("end-winner", "My winner", "1"))
-            (button("end-their_mistake", "Their mistake", "2"))
-            span { "You lost it:" }
-            (button("end-their_winner", "Their winner", "3"))
-            (button("end-net", "I hit the net", "4"))
-            (button("end-out", "I hit it out", "5"))
-            span { "Or:" }
-            (button("end-let", "Replayed", "6"))
-            (button("end-none", "No answer", "0"))
+            span .name { "Mark" }
+            div .row {
+                (main_button("start", "Rally starts", "S"))
+                (button("end", "Rally ends", "E"))
+                (button("split", "Split here", "X"))
+                (button("undo", "Undo", "Ctrl+Z"))
+            }
+        }
+        div .controls {
+            span .name { "Selected rally" }
+            div .row {
+                (button("replay", "Replay", "Enter"))
+                (button("set-start", "Start here", "["))
+                (button("set-end", "End here", "]"))
+                (button("merge", "Join with next", "M"))
+                (button("remove", "Delete", "Del"))
+            }
+        }
+    }
+}
+
+fn ending_buttons() -> MaudHtml {
+    html! {
+        div #ending .controls {
+            span .name { "You won it" }
+            div .row {
+                (button("end-winner", "My winner", "1"))
+                (button("end-their_mistake", "Their mistake", "2"))
+            }
+            span .name { "You lost it" }
+            div .row {
+                (button("end-their_winner", "Their winner", "3"))
+                (button("end-net", "I hit the net", "4"))
+                (button("end-out", "I hit it out", "5"))
+            }
+            span .name { "Neither" }
+            div .row {
+                (button("end-let", "Replayed", "6"))
+                (button("end-none", "No answer", "0"))
+            }
+        }
+        div #guessing .controls hidden {
+            span .name { "Gemini" }
+            div .row {
+                span #guess {}
+                (button("accept-guess", "Correct", "G"))
+            }
+        }
+    }
+}
+
+fn suggestion_controls() -> MaudHtml {
+    html! {
+        div #answering .controls hidden {
+            span .name { "Suggestion" }
+            div .row {
+                (main_button("confirm", "Correct", "Y"))
+                (button("reject", "Not a rally", "N"))
+                (button("next", "Next", "J"))
+                label {
+                    "At least "
+                    select #at-least {
+                        @for percent in [95, 90, 85, 80, 70] {
+                            option value=(percent) selected[percent == 90] { (percent) "%" }
+                        }
+                    }
+                }
+                button #confirm-all type="button" data-action="confirm-all" {}
+            }
+        }
+    }
+}
+
+fn lines() -> MaudHtml {
+    html! {
+        div .lines {
+            span .sub { "Whole game" }
+            div #whole .strip title="The whole game. Click to jump." {}
+            span .sub { "This minute" }
+            div #near .strip title="One minute around the current position. Click to jump." {}
+            div .legend {
+                span { span .key .rally {} "Rally" }
+                span { span .key .chosen {} "Selected" }
+                span { span .key .suggestion {} "Suggested, not checked" }
+                span { span .key .open {} "Started, no end yet" }
+            }
         }
     }
 }
 
 fn hints() -> MaudHtml {
     html! {
-        p .hint {
-            "1 to 6 say how the selected rally ended and go to the next one without an answer. "
-            "On a suggestion they also confirm it. T plays the end of the next rally without an answer."
-        }
-        p .hint {
-            "Left and Right move 5 seconds (Shift: 1 second, Ctrl: 1 minute). "
-            "Comma and full stop move one frame. Up and Down change the speed."
+        details .keys {
+            summary { "More keys" }
+            dl {
+                dt { kbd { "1" } " to " kbd { "6" } }
+                dd { "Say how the selected rally ended, and go to the next one without an answer. On a suggestion they also confirm it." }
+                dt { kbd { "T" } }
+                dd { "Play the end of the next rally without an answer" }
+                dt { kbd { "←" } " " kbd { "→" } }
+                dd { "Move 5 seconds. With Shift 1 second, with Ctrl 1 minute." }
+                dt { kbd { "," } " " kbd { "." } }
+                dd { "Move one frame" }
+                dt { kbd { "↑" } " " kbd { "↓" } }
+                dd { "Change the speed" }
+            }
         }
     }
 }
@@ -249,10 +337,15 @@ pub(crate) async fn page(
 
     let body = html! {
         style { (STYLE) }
-        p {
-            a href=(game_url) { "Back to " (game.title) }
-            " · "
-            a href=(format!("{game_url}#export")) { "Download the rallies" }
+        div .head {
+            div {
+                (crumbs(&[("/", "Games"), (&game_url, &game.title)], "Mark rallies"))
+                h1 .hide { "Mark rallies: " (game.title) }
+            }
+            div .row {
+                a .button href=(format!("{game_url}#export")) { "Download the rallies" }
+                a .button href=(format!("{game_url}/summary")) { "Summary" }
+            }
         }
         div #review data-game=(game_url) {
             div .player {
@@ -265,60 +358,33 @@ pub(crate) async fn page(
                         }
                     }
                 }
-                div #marking .controls hidden {
+                div #marking .row hidden {
                     span {
                         "Drag the dots to the corners of the near half: two on the baseline, "
                         "and two on the floor where the outer sidelines meet the net."
                     }
-                    button type="button" data-action="save-court" { "Find rallies" }
+                    button .primary type="button" data-action="save-court" { "Find rallies" }
                     button type="button" data-action="cancel-court" { "Cancel" }
                 }
                 div .now {
+                    (button("play", "Play or pause", "Space"))
                     strong #time { "0:00.0" }
                     span #speed { "1×" }
                     span #message role="status" {}
                     span #saved role="status" { "Loading" }
                 }
-                div #whole .strip title="The whole game. Click to jump." {}
-                div #near .strip title="One minute around the current position. Click to jump." {}
-                div .controls {
-                    (button("play", "Play", "Space"))
-                    (button("start", "Rally starts", "S"))
-                    (button("end", "Rally ends", "E"))
-                    (button("split", "Split here", "X"))
-                    (button("undo", "Undo", "Ctrl+Z"))
-                }
-                div .controls {
-                    span { "Selected rally:" }
-                    (button("replay", "Replay", "Enter"))
-                    (button("set-start", "Start here", "["))
-                    (button("set-end", "End here", "]"))
-                    (button("merge", "Join with next", "M"))
-                    (button("remove", "Delete", "Del"))
-                }
-                (ending_buttons())
-                div #guessing .controls hidden {
-                    span #guess {}
-                    (button("accept-guess", "Correct", "G"))
-                }
-                div #answering .controls hidden {
-                    span { "Suggestion:" }
-                    (button("confirm", "Correct", "Y"))
-                    (button("reject", "Not a rally", "N"))
-                    (button("next", "Next", "J"))
-                    label {
-                        "At least "
-                        select #at-least {
-                            @for percent in [95, 90, 85, 80, 70] {
-                                option value=(percent) selected[percent == 90] { (percent) "%" }
-                            }
+                (lines())
+                div .tools {
+                    (suggestion_controls())
+                    (marking_controls())
+                    (ending_buttons())
+                    div .controls {
+                        span .name { "Court" }
+                        div .row {
+                            button #mark-court type="button" data-action="mark-court" disabled { "Suggest rallies" }
+                            span #searching .note role="status" {}
                         }
                     }
-                    button #confirm-all type="button" data-action="confirm-all" {}
-                }
-                div .controls {
-                    button #mark-court type="button" data-action="mark-court" disabled { "Suggest rallies" }
-                    span #searching role="status" {}
                 }
                 (hints())
             }
@@ -331,7 +397,12 @@ pub(crate) async fn page(
         script { (SCRIPT) }
     };
     Ok(Html(
-        layout(&format!("Mark rallies: {}", game.title), &body).into_string(),
+        layout(
+            &format!("Mark rallies: {}", game.title),
+            Page::Review,
+            &body,
+        )
+        .into_string(),
     ))
 }
 

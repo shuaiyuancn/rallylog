@@ -19,6 +19,7 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
 use crate::AppState;
+use crate::ui::{Tone, banner};
 use crate::web::AppError;
 
 const VIDEO: &str = "rallies.mp4";
@@ -74,22 +75,21 @@ impl Export {
         let url = format!("/games/{}/export", game.id.0);
         html! {
             section #export {
-                h3 { "Download rallies" }
+                h2 { "Download rallies" }
                 @if self.is_busy() {
                     script { (RELOAD) }
-                    p { "Making the files. This page shows them when they are ready." }
+                    p .busy role="status" { "Making the files. This page shows them when they are ready." }
                 } @else {
                     @if let Some(error) = self.job.as_ref().and_then(|job| job.error.as_ref()) {
-                        p { "The files could not be made:" }
-                        p .error { (error) }
+                        (banner(Tone::Failed, &html! { strong { "The files could not be made" } p .error { (error) } }))
                     }
                     @if let Some((video, clips)) = self.files {
-                        ul {
-                            li { a href=(format!("{url}/{VIDEO}")) { "One video without the breaks" } " (" (megabytes(video)) ")" }
-                            li { a href=(format!("{url}/{CLIPS}")) { "One clip for each rally, in a zip file" } " (" (megabytes(clips)) ")" }
+                        ul .links {
+                            li { a href=(format!("{url}/{VIDEO}")) { "One video without the breaks" } " " span .sub { (megabytes(video)) } }
+                            li { a href=(format!("{url}/{CLIPS}")) { "One clip for each rally, in a zip file" } " " span .sub { (megabytes(clips)) } }
                         }
                         @if self.outdated && self.rallies > 0 {
-                            p { "The rallies have changed since these files were made." }
+                            (banner(Tone::Warning, &html! { "The rallies have changed since these files were made." }))
                         }
                     }
                     @if self.rallies > 0 {
@@ -99,7 +99,7 @@ impl Export {
                         }
                     }
                     @if self.rallies == 0 {
-                        p { "Mark or confirm some rallies first." }
+                        p .note { "Mark or confirm some rallies first." }
                     } @else if self.files.is_none() || self.outdated {
                         form method="post" action=(url) {
                             div {

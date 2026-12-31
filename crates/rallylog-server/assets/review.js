@@ -597,6 +597,10 @@
     $("guessing").hidden = !guess;
     if (guess) $("guess").textContent = `${describe(guess)}. ${guess.reason}`;
     drawConfirmAll();
+    // The main button is the one that comes next.
+    for (const [action, isNext] of [["start", open === null], ["end", open !== null]]) {
+      document.querySelector(`[data-action="${action}"]`).classList.toggle("primary", isNext);
+    }
     $("left").textContent = left.length
       ? `${left.length} suggested, not checked yet. The percentage is the chance that you will accept it as it is, judged by your answers so far.`
       : "";
@@ -703,7 +707,7 @@
     const key = event.key.toLowerCase();
     if (event.altKey || event.metaKey || event.target.closest("select")) return;
     // A button reached with Tab keeps its usual keys.
-    if (event.target.closest("button, a") && (key === " " || key === "enter")) return;
+    if (event.target.closest("button, a, summary") && (key === " " || key === "enter")) return;
 
     let action;
     if (key === "arrowleft" || key === "arrowright") {
@@ -724,7 +728,7 @@
   }
   // Keep the keyboard on the video after a mouse click on a button.
   $("review").addEventListener("mousedown", (event) => {
-    if (event.target.closest("button")) event.preventDefault();
+    if (event.target.closest("button, summary")) event.preventDefault();
   });
 
   video.addEventListener("play", tick);

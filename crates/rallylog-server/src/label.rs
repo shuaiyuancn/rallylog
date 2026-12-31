@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use crate::AppState;
 use crate::review::ApiError;
 use crate::summary::{self, Stats};
+use crate::ui::{Tone, banner};
 use crate::web::AppError;
 
 const API: &str = "https://generativelanguage.googleapis.com";
@@ -277,13 +278,12 @@ impl Labels {
             .is_some_and(|job| matches!(job.status, JobStatus::Queued | JobStatus::Running));
         html! {
             section #labels {
-                h3 { "How rallies ended, by Gemini" }
+                h2 { "How rallies ended, by Gemini" }
                 @if busy {
-                    p { "Asking. Rallies left: " (self.open) ". Load the page again to see how far it is." }
+                    p .busy role="status" { "Asking. Rallies left: " (self.open) ". Load the page again to see how far it is." }
                 } @else {
                     @if let Some(error) = self.job.as_ref().and_then(|job| job.error.as_ref()) {
-                        p { "It stopped early:" }
-                        p .error { (error) }
+                        (banner(Tone::Failed, &html! { strong { "It stopped early" } p .error { (error) } }))
                     }
                     @if self.guessed > 0 {
                         p {
@@ -292,7 +292,7 @@ impl Labels {
                         }
                     }
                     @if self.open > 0 {
-                        p {
+                        p .note {
                             "Optional. This sends the last seconds of each confirmed rally without an "
                             "answer to Google. By its prices from January 2027, a game of 40 rallies "
                             "costs roughly one dollar on your key. Nothing is sent until you press the button."
@@ -303,7 +303,7 @@ impl Labels {
                             }
                         }
                     } @else if self.guessed == 0 {
-                        p { "There is no confirmed rally without an answer." }
+                        p .note { "There is no confirmed rally without an answer." }
                     }
                 }
             }
