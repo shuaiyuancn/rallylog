@@ -630,7 +630,11 @@ async fn rallies_are_found_without_asking() {
     upload("Second", "A3", true).await;
     upload("Elsewhere", "B1", true).await;
     let asks = |index: &str| index.matches("mark the court corners").count();
-    assert_eq!(asks(&page("/").await), 3);
+    // The game marked by hand says so too, or nobody would know.
+    let index = page("/").await;
+    assert_eq!(asks(&index), 4);
+    assert!(index.contains("4 games have no court corners"));
+    assert!(page("/games/2").await.contains("/games/2/review#corners"));
     let search = &suggestions(&app, 1).await["search"];
     assert_eq!(*search, serde_json::Value::Null);
 
@@ -648,7 +652,9 @@ async fn rallies_are_found_without_asking() {
     assert_eq!([found(3).await, found(4).await], [1, 0]);
     assert_eq!(suggestions(&app, 3).await["court"], court);
     let index = page("/").await;
-    assert_eq!(asks(&index), 1);
+    assert_eq!(asks(&index), 2);
+    assert!(index.contains("2 games have no court corners"));
+    assert!(!page("/games/1").await.contains("no court corners"));
     assert_eq!(index.matches("1 to check").count(), 2);
 
     // Later uploads need nothing at all.

@@ -34,3 +34,4 @@ kbd { font-size: 0.8em; color: #555; }
 #list button { flex-wrap: wrap; }
 #list button span:nth-child(4) { flex-basis: 100%; font-size: 0.85rem; opacity: 0.75; }
 #list button span:nth-child(4):empty { display: none; }
+#marking { margin-top: 0.5rem; }

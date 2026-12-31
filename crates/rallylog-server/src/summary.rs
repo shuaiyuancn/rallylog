@@ -18,7 +18,7 @@ use crate::AppState;
 use crate::label::guess_at;
 use crate::movement::{self, Movement, Track};
 use crate::points::{self, Points};
-use crate::web::{AppError, layout};
+use crate::web::{AppError, corners_url, layout};
 
 const STYLE: MaudHtml = MaudHtml::from_already_escaped_const(include_str!("../assets/summary.css"));
 
@@ -463,8 +463,10 @@ pub(crate) async fn session_page(
             } @else if game.proxy_path.is_some() {
                 h3 { "Your movement" }
                 p {
-                    a href=(format!("/games/{id}/review")) {
-                        @if has_court { "Suggest rallies again" } @else { "Mark the court corners" }
+                    @if has_court {
+                        a href=(format!("/games/{id}/review")) { "Suggest rallies again" }
+                    } @else {
+                        a href=(corners_url(game.id)) { "Mark the court corners" }
                     }
                     " to see how far and how fast you moved."
                 }
