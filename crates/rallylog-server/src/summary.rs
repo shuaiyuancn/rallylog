@@ -250,6 +250,10 @@ impl Stats {
         median(&self.movement.as_ref()?.returns_s)
     }
 
+    pub(crate) fn points(&self) -> Option<&Points> {
+        self.points.as_ref()
+    }
+
     /// Who won a rally, if that is certain enough to build on.
     pub(crate) fn sure_outcome(&self, i: usize) -> Option<Outcome> {
         self.points.as_ref()?.sure_outcome(i)
@@ -732,7 +736,7 @@ fn across_sentences(sessions: &[&Session]) -> Vec<String> {
 }
 
 /// The games asked for with `?game=1&game=2`. `None` means all of them.
-fn chosen(query: Option<&str>) -> Option<Vec<i64>> {
+pub(crate) fn chosen(query: Option<&str>) -> Option<Vec<i64>> {
     let ids: Vec<i64> = query?
         .split('&')
         .filter_map(|pair| pair.strip_prefix("game=")?.parse().ok())

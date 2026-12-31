@@ -4,8 +4,9 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use thiserror::Error;
 
 use crate::model::{
-    CandidateId, Ending, EndingGuess, Game, GameId, Job, JobId, JobKind, JobStatus, NewRally,
-    NewRallyCandidate, Outcome, Rally, RallyCandidate, RallyId, ServeCourt, Side,
+    CandidateId, Ending, EndingGuess, Flank, FocusId, FocusPoint, Game, GameId, Job, JobId,
+    JobKind, JobStatus, Loss, NewRally, NewRallyCandidate, Outcome, Rally, RallyCandidate, RallyId,
+    Report, ReportId, ServeCourt, Side, Went,
 };
 
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -17,6 +18,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (6, include_str!("../migrations/0006_export_jobs.sql")),
     (7, include_str!("../migrations/0007_endings.sql")),
     (8, include_str!("../migrations/0008_ending_guesses.sql")),
+    (9, include_str!("../migrations/0009_reports.sql")),
 ];
 
 #[derive(Debug, Error)]
@@ -533,6 +535,165 @@ impl Store {
             });
         }
         Ok(guesses)
+    }
+
+    /// Replaces what is known about how the points of a game were lost.
+    pub fn replace_losses(&self, game_id: GameId, losses: &[Loss]) -> Result<(), StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM losses WHERE game_id = ?1", params![game_id.0])?;
+        for loss in losses {
+            tx.execute(
+                "INSERT INTO losses (game_id, end_s, went, side) VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    game_id.0,
+                    loss.end_s,
+                    loss.went.as_str(),
+                    loss.side.map(Flank::as_str),
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_losses(&self, game_id: GameId) -> Result<Vec<Loss>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT end_s, went, side FROM losses WHERE game_id = ?1 ORDER BY end_s")?;
+        let rows = stmt.query_map(params![game_id.0], |row| {
+            Ok((
+                row.get(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        let mut losses = Vec::new();
+        for row in rows {
+            let (end_s, went, side) = row?;
+            losses.push(Loss {
+                end_s,
+                went: Went::parse(&went).ok_or(StoreError::InvalidValue {
+                    column: "losses.went",
+                    value: went,
+                })?,
+                side: side
+                    .map(|side| {
+                        Flank::parse(&side).ok_or(StoreError::InvalidValue {
+                            column: "losses.side",
+                            value: side,
+                        })
+                    })
+                    .transpose()?,
+            });
+        }
+        Ok(losses)
+    }
+
+    /// Stores a report with its focus points, given as title and content.
+    pub fn add_report(
+        &self,
+        title: &str,
+        content: &str,
+        games: &[GameId],
+        focus: &[(String, String)],
+    ) -> Result<ReportId, StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO reports (title, content) VALUES (?1, ?2)",
+            params![title, content],
+        )?;
+        let id = tx.last_insert_rowid();
+        for game in games {
+            tx.execute(
+                "INSERT INTO report_games (report_id, game_id) VALUES (?1, ?2)",
+                params![id, game.0],
+            )?;
+        }
+        for (title, content) in focus {
+            tx.execute(
+                "INSERT INTO focus_points (report_id, title, content) VALUES (?1, ?2, ?3)",
+                params![id, title, content],
+            )?;
+        }
+        tx.commit()?;
+        Ok(ReportId(id))
+    }
+
+    /// All reports, the newest first.
+    pub fn list_reports(&self) -> Result<Vec<Report>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, title, content, created_at FROM reports ORDER BY id DESC")?;
+        let mut reports = stmt
+            .query_map([], |row| {
+                Ok(Report {
+                    id: ReportId(row.get(0)?),
+                    title: row.get(1)?,
+                    content: row.get(2)?,
+                    created_at: row.get(3)?,
+                    games: Vec::new(),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT game_id FROM report_games WHERE report_id = ?1 ORDER BY game_id")?;
+        for report in &mut reports {
+            report.games = stmt
+                .query_map(params![report.id.0], |row| row.get(0).map(GameId))?
+                .collect::<Result<_, _>>()?;
+        }
+        Ok(reports)
+    }
+
+    /// Deletes a report and its focus points.
+    pub fn delete_report(&self, id: ReportId) -> Result<(), StoreError> {
+        let deleted = self
+            .conn
+            .execute("DELETE FROM reports WHERE id = ?1", params![id.0])?;
+        if deleted == 0 {
+            return Err(StoreError::NotFound {
+                entity: "report",
+                id: id.0,
+            });
+        }
+        Ok(())
+    }
+
+    /// The focus points of all reports, the oldest first.
+    pub fn list_focus_points(&self) -> Result<Vec<FocusPoint>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, report_id, title, content, closed_at FROM focus_points ORDER BY id",
+        )?;
+        let points = stmt
+            .query_map([], |row| {
+                Ok(FocusPoint {
+                    id: FocusId(row.get(0)?),
+                    report_id: ReportId(row.get(1)?),
+                    title: row.get(2)?,
+                    content: row.get(3)?,
+                    closed_at: row.get(4)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(points)
+    }
+
+    /// Closes a focus point, or opens it again.
+    pub fn set_focus_closed(&self, id: FocusId, closed: bool) -> Result<(), StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE focus_points
+             SET closed_at = CASE WHEN ?2 THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now') END
+             WHERE id = ?1",
+            params![id.0, closed],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound {
+                entity: "focus point",
+                id: id.0,
+            });
+        }
+        Ok(())
     }
 
     /// Where the player was all through a game, as JSON.
@@ -1185,5 +1346,44 @@ mod tests {
 
         store.set_candidate_rejected(game, first, false).unwrap();
         assert_eq!(times(), [(1.0, false), (30.0, false)]);
+    }
+
+    #[test]
+    fn deleting_a_report_takes_only_its_focus_points() {
+        let store = Store::open_in_memory().unwrap();
+        let game = store.create_game("G", "/v/1.mp4").unwrap().id;
+        let loss = Loss {
+            end_s: 5.0,
+            went: Went::InFront,
+            side: Some(Flank::Right),
+        };
+        store.replace_losses(game, &[loss]).unwrap();
+        let focus = |name: &str| (name.to_owned(), "{}".to_owned());
+        let first = store
+            .add_report("First", "{}", &[game], &[focus("a"), focus("b")])
+            .unwrap();
+        let second = store
+            .add_report("Second", "{}", &[game], &[focus("c")])
+            .unwrap();
+        let titles = || -> Vec<String> {
+            let points = store.list_focus_points().unwrap();
+            points.into_iter().map(|p| p.title).collect()
+        };
+        assert_eq!(titles(), ["a", "b", "c"]);
+        assert_eq!(store.list_reports().unwrap()[0].id, second);
+        assert_eq!(store.list_reports().unwrap()[1].games, [game]);
+
+        let point = store.list_focus_points().unwrap()[2].id;
+        store.set_focus_closed(point, true).unwrap();
+        assert!(store.list_focus_points().unwrap()[2].closed_at.is_some());
+        store.set_focus_closed(point, false).unwrap();
+        assert!(store.list_focus_points().unwrap()[2].closed_at.is_none());
+
+        store.delete_report(first).unwrap();
+        assert_eq!(titles(), ["c"]);
+        assert_eq!(store.list_losses(game).unwrap(), [loss]);
+        assert!(store.get_game(game).unwrap().is_some());
+        assert!(store.delete_report(first).is_err());
+        assert!(store.set_focus_closed(FocusId(999), true).is_err());
     }
 }

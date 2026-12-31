@@ -28,7 +28,7 @@ pub(crate) struct Answer {
     rejected: bool,
 }
 
-async fn with_store<T: Send + 'static>(
+pub(crate) async fn with_store<T: Send + 'static>(
     state: &AppState,
     work: impl FnOnce(&Store) -> Result<T, ApiError> + Send + 'static,
 ) -> Result<T, ApiError> {
@@ -36,7 +36,7 @@ async fn with_store<T: Send + 'static>(
     tokio::task::spawn_blocking(move || work(&store.lock().expect("store lock poisoned"))).await?
 }
 
-fn missing(err: StoreError) -> ApiError {
+pub(crate) fn missing(err: StoreError) -> ApiError {
     match err {
         StoreError::NotFound { .. } => ApiError::NotFound,
         err => err.into(),

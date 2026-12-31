@@ -205,6 +205,12 @@ ul.links { display: grid; gap: var(--spacing-2); padding: 0; list-style: none; }
   .meta { grid-template-columns: minmax(0, 1fr); gap: 0; }
   .meta dd + dt { margin-top: var(--spacing-3); }
 }
+@media (max-width: 480px) {
+  .top nav { justify-content: space-between; }
+  .top a.brand { margin-left: 0; padding: var(--spacing-1) 0; }
+  .top a { padding: var(--spacing-1-5) var(--spacing-2); }
+  .brand span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+}
 @media (prefers-reduced-motion: reduce) {
   *, ::before, ::after { transition: none !important; }
   .busy::before { animation-duration: 3s; }

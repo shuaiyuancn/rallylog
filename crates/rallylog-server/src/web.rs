@@ -19,7 +19,7 @@ use crate::export::Export;
 use crate::label::Labels;
 use crate::points::Points;
 use crate::ui::{Page, Tone, banner, crumbs, duration, layout, time, timeline};
-use crate::{AppState, export, label, review, suggest, summary, ui};
+use crate::{AppState, export, label, reports, review, suggest, summary, ui};
 
 const UPLOAD_STYLE: MaudHtml =
     MaudHtml::from_already_escaped_const(include_str!("../assets/upload.css"));
@@ -55,6 +55,15 @@ pub fn build_router(state: AppState) -> Router {
         .route("/assets/icon.svg", get(ui::icon))
         .route("/assets/figtree-latin.woff2", get(ui::font_latin))
         .route("/assets/figtree-latin-ext.woff2", get(ui::font_latin_ext))
+        .route("/games/{id}/losses", put(reports::save_losses))
+        .route("/reports", get(reports::list_page).post(reports::create))
+        .route("/reports/material", get(reports::material))
+        .route(
+            "/reports/{id}",
+            get(reports::report_page).delete(reports::delete),
+        )
+        .route("/focus/{id}/close", post(reports::close))
+        .route("/focus/{id}/reopen", post(reports::reopen))
         .route("/healthz", get(healthz))
         .with_state(state)
 }

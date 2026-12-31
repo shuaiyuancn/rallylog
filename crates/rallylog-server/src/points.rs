@@ -166,6 +166,10 @@ impl Points {
         (scored.sure && self.reliable()).then_some(scored.outcome)
     }
 
+    pub(crate) fn scored(&self, i: usize) -> &ScoredRally {
+        &self.list[i].scored
+    }
+
     fn unsure(&self) -> usize {
         self.list.iter().filter(|p| !p.scored.sure).count()
     }

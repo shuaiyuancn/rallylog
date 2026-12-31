@@ -41,6 +41,8 @@ pub(crate) struct SaveMarks {
 pub(crate) enum ApiError {
     NotFound,
     Invalid(&'static str),
+    /// Like `Invalid`, with a reason that names what is wrong.
+    Refused(String),
     Conflict,
     Internal(String),
 }
@@ -62,6 +64,7 @@ impl IntoResponse for ApiError {
         match self {
             Self::NotFound => (StatusCode::NOT_FOUND, "not found").into_response(),
             Self::Invalid(why) => (StatusCode::BAD_REQUEST, why).into_response(),
+            Self::Refused(why) => (StatusCode::BAD_REQUEST, why).into_response(),
             Self::Conflict => {
                 (StatusCode::CONFLICT, "the marks were changed elsewhere").into_response()
             }

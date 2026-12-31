@@ -15,6 +15,7 @@ const SCRIPT: MaudHtml = MaudHtml::from_already_escaped_const(include_str!("../a
 pub(crate) enum Page {
     Games,
     Across,
+    Reports,
     /// A page below the games.
     Game,
     /// The same, with room for a video.
@@ -36,9 +37,10 @@ pub(crate) fn layout(title: &str, page: Page, body: &MaudHtml) -> MaudHtml {
             body {
                 header .top {
                     nav aria-label="Main" {
-                        a .brand href="/" { (logo()) "rallylog" }
+                        a .brand href="/" { (logo()) span { "rallylog" } }
                         a href="/" aria-current=[(page == Page::Games).then_some("page")] { "Games" }
                         a href="/summary" aria-current=[(page == Page::Across).then_some("page")] { "Across sessions" }
+                        a href="/reports" aria-current=[(page == Page::Reports).then_some("page")] { "Reports" }
                     }
                 }
                 main .full[page == Page::Review] { (body) }

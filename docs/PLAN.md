@@ -37,6 +37,7 @@ hs runs Ubuntu 24.04 with 12 cores, 15 GB of RAM, AMD integrated graphics (Lucie
 5. Rally labelling. The server is local: in singles this player stands by the centre line to serve and about a metre to the side to receive, so the position when a rally starts gives the server and the service court. `rallylog-score` finds the course of the game that explains all rallies best, allowing for lets, a missing rally and players who use the wrong court. On four games it gave 13-21, 21-17, 16-21 and 21-19. The two games marked by hand fit without any exception. Nobody has compared the scores with what the players remember. The user tags how a point ended with one key on the review page (`rallies.ending`), and an answer overrides what was worked out. Gemini can suggest the ending instead. It is off until the user sets `GEMINI_API_KEY` and presses the button on a game's page, because the clips (six seconds before the end of each confirmed rally and two after) leave the home network. It may only choose endings that fit who won. Its answers are kept apart in `ending_guesses`, are marked in the summaries, and take one key to accept. How often it is right has not been measured.
 6. Review. Labels under a confidence threshold go into a review queue in the web UI. Corrections are stored and reused as few-shot examples.
 7. Report. Aggregate in SQL, render the report, cut the rallies-only video with ffmpeg.
+8. Reports on play. When the user asks, Claude watches the lost points in a session on the PC, says where the shuttle went on each (`losses`), and writes a report with things to work on (`reports`, `focus_points`). rallylog does all the counting. A focus point has a measure, such as points lost to a shuttle past the player out of all points on their own serve, and the next report works it out for the new games. It says better or worse only if a 90% interval for the difference leaves out zero. The method is in `.claude/skills/analyse-play`.
 
 ## Where API models fit
 
@@ -47,7 +48,7 @@ Local models handle per-frame work, because sending every frame to an API is slo
 | Rally endings | Gemini video input | Accepts clips directly and returns structured JSON. At 280 tokens per frame, an eight-second clip at 5 fps is about 11,000 input tokens, so a 40-rally game is under 500k. |
 | Confidence scoring and routing | Jev (TypeSafe AI) | Returns typed decisions with calibrated probabilities, which is what the review threshold needs. It takes text, so it scores the features and Gemini's label for each rally. |
 | Clip labelling, alternative | VideoJev | A video model from the same family. I found no hosted API for it, so it stays an option until one exists. |
-| Written summary | Any text model | Reads the aggregated stats and a few sample rallies. |
+| Reports on play | Claude, in a session the user starts | Watches the lost points and writes the text. rallylog needs no key for it. |
 
 The calls about endings go through one `Labeler` trait, so providers can be swapped and compared on the same clips.
 
