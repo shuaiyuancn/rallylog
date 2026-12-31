@@ -257,6 +257,112 @@ pub struct NewRally {
     pub ending: Option<Ending>,
 }
 
+/// Where the shuttle went when the `Near` player lost a point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Went {
+    /// Past the player, to the middle or the back of the court.
+    Past,
+    /// Down in front of the player.
+    InFront,
+    /// The player hit the net.
+    Net,
+    /// The player hit it out.
+    Out,
+    /// Down by the middle of the court, near the player.
+    Centre,
+    /// Somebody looked and could not tell.
+    Unclear,
+}
+
+impl Went {
+    pub const ALL: [Self; 6] = [
+        Self::Past,
+        Self::InFront,
+        Self::Net,
+        Self::Out,
+        Self::Centre,
+        Self::Unclear,
+    ];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Past => "past",
+            Self::InFront => "in_front",
+            Self::Net => "net",
+            Self::Out => "out",
+            Self::Centre => "centre",
+            Self::Unclear => "unclear",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|went| went.as_str() == s)
+    }
+}
+
+/// A side of the court as the `Near` player sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Flank {
+    Left,
+    Right,
+}
+
+impl Flank {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        [Self::Left, Self::Right]
+            .into_iter()
+            .find(|side| side.as_str() == s)
+    }
+}
+
+/// How the point of the rally ending at `end_s` was lost.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Loss {
+    pub end_s: f64,
+    pub went: Went,
+    pub side: Option<Flank>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ReportId(pub i64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FocusId(pub i64);
+
+/// A report on how the player plays. The server knows what `content` holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Report {
+    pub id: ReportId,
+    pub title: String,
+    pub content: String,
+    pub created_at: String,
+    pub games: Vec<GameId>,
+}
+
+/// Something a report says to work on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FocusPoint {
+    pub id: FocusId,
+    pub report_id: ReportId,
+    pub title: String,
+    pub content: String,
+    pub closed_at: Option<String>,
+}
+
 /// How a hosted model thinks that the rally ending at `end_s` ended.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EndingGuess {

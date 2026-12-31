@@ -1,0 +1,15 @@
+.text { max-width: 45rem; white-space: pre-line; overflow-wrap: anywhere; }
+.sheet.stack { align-content: start; }
+.sheet h3 { overflow-wrap: anywhere; }
+.verdict { font-weight: 600; white-space: nowrap; }
+.points { display: grid; gap: var(--spacing-3); max-width: 45rem; padding-left: var(--spacing-5); }
+.points li::marker { color: var(--color-icon-secondary); }
+@media (max-width: 640px) {
+  .follow thead { display: none; }
+  .follow tr, .follow td { display: block; }
+  .follow tr + tr { border-top: 1px solid var(--color-border); }
+  .follow td { padding: var(--spacing-1) var(--spacing-4); border: 0; text-align: left; }
+  .follow td:first-child { padding-top: var(--spacing-3); }
+  .follow td:last-child { padding-bottom: var(--spacing-3); }
+  .follow td[data-label]::before { content: attr(data-label) ": "; color: var(--color-text-secondary); font-weight: 400; }
+}

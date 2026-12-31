@@ -879,3 +879,197 @@ async fn pages_bring_their_own_font_and_icon() {
     }
     assert!(!page.contains("https://"));
 }
+
+/// Three games of 24 rallies. The opponent's winners end a third, none and
+/// half of them.
+async fn three_games() -> (TempDir, axum::Router) {
+    let (dir, state) = test_state(Arc::new(FakeIngest::succeeding(600.0)));
+    let app = build_router(state.clone());
+    for (game, lost_every) in [(1, 3), (2, 100), (3, 2)] {
+        app.clone()
+            .oneshot(multipart_upload_request(
+                &format!("Game {game}"),
+                "game.mp4",
+                b"video",
+            ))
+            .await
+            .expect("upload request");
+        run_worker_once(&state).await.expect("run worker once");
+        let marks: Vec<serde_json::Value> = (0..24)
+            .map(|i| {
+                let ending = if i % lost_every == 1 && lost_every < 100 {
+                    "their_winner"
+                } else {
+                    "winner"
+                };
+                serde_json::json!({
+                    "start_s": 20 * i, "end_s": 20 * i + 6, "ending": ending,
+                })
+            })
+            .collect();
+        let body = serde_json::json!({ "before": [], "after": marks });
+        let saved = put(&app, &format!("/games/{game}/rallies"), body).await;
+        assert_eq!(saved, StatusCode::NO_CONTENT);
+    }
+    (dir, app)
+}
+
+async fn send(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    body: &serde_json::Value,
+) -> (StatusCode, String) {
+    let request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .expect("request");
+    let resp = app.clone().oneshot(request).await.expect("send");
+    (resp.status(), response_text(resp).await)
+}
+
+async fn material(app: &axum::Router, query: &str) -> serde_json::Value {
+    let (status, text) = text_at(app, &format!("/reports/material{query}")).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    serde_json::from_str(&text).expect("json")
+}
+
+/// Says that the shuttle went past the player on every lost point.
+async fn all_past(app: &axum::Router, game: i64) {
+    let found = material(app, &format!("?game={game}")).await;
+    let losses: Vec<serde_json::Value> = found["games"][0]["lost_without_detail"]
+        .as_array()
+        .expect("ends")
+        .iter()
+        .map(|end| serde_json::json!({ "end_s": end, "went": "past" }))
+        .collect();
+    let uri = format!("/games/{game}/losses");
+    assert_eq!(put(app, &uri, losses.into()).await, StatusCode::NO_CONTENT);
+}
+
+fn report(title: &str, games: &[i64], focus: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "title": title,
+        "summary": "All about <b>it</b>",
+        "games": games,
+        "findings": [{
+            "text": "You stand still",
+            "basis": "watched",
+            "clips": [{ "game": games[0], "start_s": 20, "end_s": 26 }],
+        }],
+        "focus": focus,
+    })
+}
+
+fn one_focus() -> serde_json::Value {
+    serde_json::json!([{
+        "title": "Get back <fast>",
+        "advice": "Step back",
+        "measure": { "went": ["past"] },
+    }])
+}
+
+#[tokio::test]
+async fn a_report_follows_up_the_one_before() {
+    let (_dir, app) = three_games().await;
+    assert!(text_at(&app, "/reports").await.1.contains("No reports yet"));
+    let found = material(&app, "").await;
+    assert_eq!(found["games"].as_array().expect("games").len(), 3);
+    assert_eq!(found["games"][0]["rallies"][0]["outcome"], "won");
+    let first = report("First", &[1], &one_focus());
+    let (status, why) = send(&app, "POST", "/reports", &first).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(why.contains("game 1 at 26, 86"), "{why}");
+
+    for game in 1..=3 {
+        all_past(&app, game).await;
+    }
+    let (status, made) = send(&app, "POST", "/reports", &first).await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    assert!(made.contains("/reports/1"));
+
+    // The first game is covered now, and says nothing about its own report.
+    let found = material(&app, "").await;
+    assert_eq!(found["games"].as_array().expect("games").len(), 2);
+    let verdict = async |query: &str| {
+        let found = material(&app, query).await;
+        let one = &found["follow_ups"][0];
+        assert_eq!(
+            one["before"],
+            serde_json::json!({ "count": 8, "total": 24 })
+        );
+        (one["now"]["count"].clone(), one["verdict"].clone())
+    };
+    assert_eq!(verdict("?game=1").await, (0.into(), "not_enough".into()));
+    assert_eq!(verdict("?game=2").await, (0.into(), "better".into()));
+    assert_eq!(verdict("?game=3").await, (12.into(), "too_close".into()));
+
+    let second = report("Second", &[2], &serde_json::json!([]));
+    let (status, made) = send(&app, "POST", "/reports", &second).await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let (_, page) = text_at(&app, "/reports/2").await;
+    assert!(page.contains("Better") && page.contains("33% (8 of 24)"));
+    assert!(page.contains("Get back &lt;fast&gt;") && page.contains("&lt;b&gt;it"));
+    assert!(page.contains("/games/2/video#t=20.000,26.000"));
+    let (_, list) = text_at(&app, "/reports").await;
+    assert!(list.contains("1 game is") && list.contains("0% (0 of 24)"));
+
+    // Closed focus points are left alone until they are opened again.
+    let nothing = serde_json::Value::Null;
+    let (status, _) = send(&app, "POST", "/focus/1/close", &nothing).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let open = async || material(&app, "?game=3").await["follow_ups"].clone();
+    assert_eq!(open().await, serde_json::json!([]));
+    assert!(text_at(&app, "/reports").await.1.contains("Reopen"));
+    send(&app, "POST", "/focus/1/reopen", &nothing).await;
+    assert_eq!(open().await.as_array().expect("list").len(), 1);
+
+    let (status, _) = send(&app, "DELETE", "/reports/1", &nothing).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(open().await, serde_json::json!([]));
+    assert_eq!(text_at(&app, "/reports/1").await.0, StatusCode::NOT_FOUND);
+    assert_eq!(text_at(&app, "/reports/2").await.0, StatusCode::OK);
+    let after = material(&app, "?game=1").await;
+    assert_eq!(
+        after["games"][0]["lost_without_detail"],
+        serde_json::json!([])
+    );
+}
+
+#[tokio::test]
+async fn reports_that_make_no_sense_are_refused() {
+    let (_dir, app) = three_games().await;
+    all_past(&app, 1).await;
+    let refused = async |body: serde_json::Value, reason: &str| {
+        let (status, why) = send(&app, "POST", "/reports", &body).await;
+        assert!(status.is_client_error(), "{body}");
+        assert!(why.contains(reason), "{why}");
+    };
+    let none = serde_json::json!([]);
+    refused(report("", &[1], &none), "empty").await;
+    refused(report("R", &[1, 1], &none), "twice").await;
+    refused(report("R", &[9], &none), "no game 9").await;
+    let mut other_clip = report("R", &[1], &none);
+    other_clip["findings"][0]["clips"][0]["game"] = 2.into();
+    refused(other_clip, "does not cover").await;
+    let mut focus = one_focus();
+    focus[0]["measure"] = serde_json::json!({ "went": ["unclear"] });
+    refused(report("R", &[1], &focus), "nobody could read").await;
+    focus[0]["measure"] = serde_json::json!({ "at_least_s": 500 });
+    refused(report("R", &[1], &focus), "no points").await;
+    focus[0]["measure"] = serde_json::json!({ "wnet": ["net"] });
+    refused(report("R", &[1], &focus), "wnet").await;
+
+    // The rally that ends at 6 s was won, and nothing ends at 13 s.
+    for end_s in [6, 13] {
+        let losses = serde_json::json!([{ "end_s": end_s, "went": "net" }]);
+        let (status, _) = send(&app, "PUT", "/games/1/losses", &losses).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    let twice =
+        serde_json::json!([{ "end_s": 26, "went": "past" }, { "end_s": 26.5, "went": "net" }]);
+    let (status, _) = send(&app, "PUT", "/games/1/losses", &twice).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
